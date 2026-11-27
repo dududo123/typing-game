@@ -1,0 +1,10 @@
+{
+  "name": "orac-typing-v3",
+  "private": true,
+  "engines": {
+    "node": "22.x"
+  },
+  "dependencies": {
+    "qrcode": "1.5.4"
+  }
+}
