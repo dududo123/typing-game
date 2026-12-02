@@ -197,11 +197,11 @@ async function summaries(client) {
 }
 async function publicStatus(client) {
   const state = await gameState(client);
-  const round = await currentRound(client, state.current_round_id);
   return {
     ok: true,
     phase: state.phase,
-    round: round ? { id: round.id, roundNo: round.round_no, prompt: state.phase === 'active' ? round.prompt_text : null, startedAt: round.started_at } : null
+    round: state.current_round_id ? { id: state.current_round_id } : null,
+    updatedAt: state.updated_at || null
   };
 }
 
@@ -295,7 +295,7 @@ async function dispatch(body) {
 
   if (action === 'health') {
     await gameState(client);
-    return { ok: true, service: 'chemiieum-minigame-v4.3' };
+    return { ok: true, service: 'chemiieum-minigame-v4.3.1' };
   }
   if (action === 'status') return publicStatus(client);
   if (action === 'state') return publicState(client, body.participantToken);
@@ -337,12 +337,26 @@ async function dispatch(body) {
   if (action === 'submit') {
     const answer = String(body.answer ?? '');
     if (!answer || answer.length > 1000) throw new Error('답안을 확인해 주세요.');
-    const participant = await participantFromToken(client, body.participantToken);
+    const requestedRoundId = String(body.roundId || '');
+    // 참가자 인증, 게임 상태, 현재 라운드 조회를 동시에 시작해 제출 대기 시간을 줄입니다.
+    const [participant, state, requestedRound] = await Promise.all([
+      participantFromToken(client, body.participantToken),
+      gameState(client),
+      requestedRoundId ? currentRound(client, requestedRoundId) : Promise.resolve(null)
+    ]);
     if (!participant) throw Object.assign(new Error('참가자 등록을 다시 해 주세요.'), { statusCode: 401 });
-    const state = await gameState(client);
     if (state.phase !== 'active' || !state.current_round_id) throw new Error('현재 답안을 접수하는 라운드가 아닙니다.');
-    const round = await currentRound(client, state.current_round_id);
-    const elapsedMs = Math.max(0, Date.now() - new Date(round.started_at).getTime());
+    const round = requestedRound?.id === state.current_round_id ? requestedRound : await currentRound(client, state.current_round_id);
+    if (!round || round.status !== 'active') throw new Error('현재 답안을 접수하는 라운드가 아닙니다.');
+    const serverElapsedMs = Math.max(0, Date.now() - new Date(round.started_at).getTime());
+    const clickedElapsedMs = Number(body.clientElapsedMs);
+    // 버튼을 누른 순간의 화면 타이머를 저장하되, 서버 시간과 5초 이상 차이나면 서버 값을 사용합니다.
+    // 우승자는 기존과 동일하게 서버에 먼저 접수된 정답 순서로 결정됩니다.
+    const clientTimingIsPlausible = Number.isFinite(clickedElapsedMs)
+      && clickedElapsedMs >= 0
+      && clickedElapsedMs <= serverElapsedMs + 1500
+      && Math.abs(serverElapsedMs - clickedElapsedMs) <= 5000;
+    const elapsedMs = Math.round(clientTimingIsPlausible ? clickedElapsedMs : serverElapsedMs);
     const { data, error } = await client.from('orac_submissions').insert({
       round_id: round.id,
       participant_id: participant.id,
@@ -392,14 +406,18 @@ async function dispatch(body) {
     if (state.phase === 'active') throw new Error('이미 진행 중인 라운드가 있습니다.');
     if (state.phase === 'ended') throw new Error('게임이 종료되었습니다. 전체 라운드 초기화 후 새 게임을 시작해 주세요.');
     if (state.phase === 'closed') throw new Error('먼저 다음 라운드 대기 버튼을 눌러 주세요.');
-    const { data: usedRows, error: usedError } = await client.from('orac_rounds').select('prompt_key').in('status', ['active', 'completed']);
+    const [usedResult, prompts, lastResult] = await Promise.all([
+      client.from('orac_rounds').select('prompt_key').in('status', ['active', 'completed']),
+      promptCatalog(client),
+      client.from('orac_rounds').select('round_no').order('round_no', { ascending: false }).limit(1)
+    ]);
+    const { data: usedRows, error: usedError } = usedResult;
     if (usedError) throw usedError;
     const used = new Set((usedRows || []).map(row => row.prompt_key));
-    const prompts = await promptCatalog(client);
     const available = prompts.filter(item => !used.has(item.key));
     if (!available.length) throw new Error(`준비된 ${prompts.length}개 문제를 모두 사용했습니다. 게임을 종료하거나 전체 라운드를 초기화해 주세요.`);
     const prompt = available[crypto.randomInt(available.length)];
-    const { data: lastRound, error: lastError } = await client.from('orac_rounds').select('round_no').order('round_no', { ascending: false }).limit(1);
+    const { data: lastRound, error: lastError } = lastResult;
     if (lastError) throw lastError;
     const roundNo = (lastRound?.[0]?.round_no || 0) + 1;
     const { data: round, error } = await client.from('orac_rounds').insert({ round_no: roundNo, prompt_key: prompt.key, prompt_text: prompt.text, status: 'active', started_at: new Date().toISOString() }).select('*').single();

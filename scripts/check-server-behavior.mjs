@@ -14,6 +14,7 @@ const sessions = [];
 const rounds = [];
 const submissions = [];
 let participantSeq = 0;
+let submissionSeq = 0;
 
 const filtered = (rows, params) => rows.filter(row => {
   for (const [key, raw] of params) {
@@ -62,6 +63,11 @@ global.fetch = async (input, init = {}) => {
   if (table === 'orac_rounds' && method === 'GET') return jsonResponse(filtered(rounds, params));
   if (table === 'orac_submissions' && method === 'HEAD') { const rows = filtered(submissions, params); return new Response(null, { status: 200, headers: { 'Content-Range': `0-${Math.max(0, rows.length - 1)}/${rows.length}` } }); }
   if (table === 'orac_submissions' && method === 'GET') return jsonResponse(filtered(submissions, params));
+  if (table === 'orac_submissions' && method === 'POST') {
+    const row = { id: ++submissionSeq, created_at: new Date().toISOString(), ...body };
+    submissions.push(row);
+    return jsonResponse([row]);
+  }
   throw new Error(`Unhandled mock request: ${method} ${table} ${url.search}`);
 };
 
@@ -93,12 +99,19 @@ assert.equal(person.token_hash, crypto.createHash('sha256').update(registration.
 state.phase = 'active';
 state.current_round_id = 'round-1';
 rounds.push({ id: 'round-1', round_no: 1, prompt_text: questions[0], started_at: new Date(Date.now() - 4321).toISOString(), status: 'active' });
-submissions.push({ id: 1, round_id: 'round-1', participant_id: person.id, elapsed_ms: 4321, created_at: new Date().toISOString() });
 const status = await call('status');
 assert.equal(status.phase, 'active');
 assert.equal(status.round.id, 'round-1');
+assert.equal('prompt' in status.round, false, '경량 상태 확인은 라운드 상세를 다시 조회하지 않아야 합니다.');
+const submitted = await call('submit', {
+  participantToken: registration.participantToken,
+  roundId: 'round-1',
+  answer: questions[0],
+  clientElapsedMs: 2600
+});
+assert.equal(submitted.elapsedMs, 2600, '네트워크 대기 시간이 아니라 제출 버튼을 누른 순간을 기록해야 합니다.');
 const publicState = await call('state', { participantToken: registration.participantToken });
-assert.deepEqual(publicState.mine, { elapsedMs: 4321 });
+assert.deepEqual(publicState.mine, { elapsedMs: 2600 });
 assert.equal('feed' in publicState, false, '참가자 상태에는 전체 접수 현황이 없어야 합니다.');
 assert.equal('rank' in publicState.mine, false, '참가자 상태에는 접수 순위가 없어야 합니다.');
 const pulse = await call('adminPulse', { adminToken: changed.adminToken });

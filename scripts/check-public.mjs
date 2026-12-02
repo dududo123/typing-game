@@ -19,12 +19,19 @@ const required = [
   'id="participantLogout"',
   'next-round-visual',
   "api('status')",
-  "api('adminPulse',"
+  "api('adminPulse',",
+  'clientElapsedMs:clickedElapsedMs',
+  'background:var(--cream);border:3px solid var(--line);border-radius:20px',
+  'background:var(--cream);border:3px solid var(--line);border-radius:22px',
+  'function loadScript(src)'
 ];
 for (const text of required) {
   if (!html.includes(text)) throw new Error(`필수 화면 요소가 없습니다: ${text}`);
 }
 for (const removed of ['내 접수 순위', '현재 접수</span>', '접수 시각</th>', 'minlength="12"', '부서·사번·이름을 등록하면 게임 대기실로 이동합니다.']) {
   if (html.includes(removed)) throw new Error(`제거 대상 화면 요소가 남아 있습니다: ${removed}`);
+}
+for (const eagerLibrary of ['<script src="https://cdn.jsdelivr.net/npm/qrcodejs', '<script src="https://cdn.jsdelivr.net/npm/xlsx']) {
+  if (html.includes(eagerLibrary)) throw new Error(`초기 화면에서 불필요한 라이브러리를 불러오고 있습니다: ${eagerLibrary}`);
 }
 console.log('public/index.html syntax and feature checks passed');
