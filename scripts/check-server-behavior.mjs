@@ -3,11 +3,11 @@ import crypto from 'node:crypto';
 import { handler } from '../netlify/functions/game.mjs';
 
 process.env.SUPABASE_URL = 'https://example.supabase.co';
-process.env.SUPABASE_SECRET_KEY = 'sb_secret_test_key_with_enough_characters';
+process.env.SUPABASE_SECRET_KEY = 'local-test-placeholder-not-a-real-key';
 process.env.ORAC_ADMIN_PASSWORD = 'initial-password';
-process.env.ORAC_SESSION_SECRET = '0123456789abcdef0123456789abcdef';
+process.env.ORAC_SESSION_SECRET = 'local-test-placeholder-value-not-secret';
 
-const state = { id: 1, phase: 'waiting', current_round_id: null };
+const state = { id: 1, phase: 'waiting', current_round_id: null, updated_at: new Date().toISOString() };
 const settings = new Map();
 const participants = [];
 const sessions = [];
@@ -46,6 +46,7 @@ global.fetch = async (input, init = {}) => {
   }
   if (table === 'orac_game_state') return jsonResponse([state]);
   if (table === 'orac_participants') {
+    if (method === 'HEAD') { const rows = filtered(participants, params); return new Response(null, { status: 200, headers: { 'Content-Range': `0-${Math.max(0, rows.length - 1)}/${rows.length}` } }); }
     if (method === 'GET') return jsonResponse(filtered(participants, params));
     if (method === 'POST') {
       const row = { id: `person-${++participantSeq}`, created_at: new Date().toISOString(), ...body };
@@ -59,6 +60,7 @@ global.fetch = async (input, init = {}) => {
   }
   if (table === 'orac_participant_sessions' && method === 'GET') return jsonResponse(filtered(sessions, params));
   if (table === 'orac_rounds' && method === 'GET') return jsonResponse(filtered(rounds, params));
+  if (table === 'orac_submissions' && method === 'HEAD') { const rows = filtered(submissions, params); return new Response(null, { status: 200, headers: { 'Content-Range': `0-${Math.max(0, rows.length - 1)}/${rows.length}` } }); }
   if (table === 'orac_submissions' && method === 'GET') return jsonResponse(filtered(submissions, params));
   throw new Error(`Unhandled mock request: ${method} ${table} ${url.search}`);
 };
@@ -92,9 +94,16 @@ state.phase = 'active';
 state.current_round_id = 'round-1';
 rounds.push({ id: 'round-1', round_no: 1, prompt_text: questions[0], started_at: new Date(Date.now() - 4321).toISOString(), status: 'active' });
 submissions.push({ id: 1, round_id: 'round-1', participant_id: person.id, elapsed_ms: 4321, created_at: new Date().toISOString() });
+const status = await call('status');
+assert.equal(status.phase, 'active');
+assert.equal(status.round.id, 'round-1');
 const publicState = await call('state', { participantToken: registration.participantToken });
 assert.deepEqual(publicState.mine, { elapsedMs: 4321 });
 assert.equal('feed' in publicState, false, '참가자 상태에는 전체 접수 현황이 없어야 합니다.');
 assert.equal('rank' in publicState.mine, false, '참가자 상태에는 접수 순위가 없어야 합니다.');
+const pulse = await call('adminPulse', { adminToken: changed.adminToken });
+assert.equal(pulse.participantCount, 1);
+assert.equal(pulse.submissionCount, 1);
+assert.equal(pulse.currentRoundId, 'round-1');
 
 console.log('server behavior checks passed');

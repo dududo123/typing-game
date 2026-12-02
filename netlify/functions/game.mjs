@@ -53,7 +53,7 @@ class RestQuery {
     const url = `${this.client.url}/rest/v1/${encodeURIComponent(this.table)}${query ? `?${query}` : ''}`;
     const headers = { apikey: this.client.key, Accept: 'application/json' };
     // Legacy service_role keys are JWTs and can be used as a Bearer token.
-    // New sb_secret_ keys authenticate through the apikey header and are not JWTs.
+    // New-format Supabase secret keys authenticate through the apikey header and are not JWTs.
     if (this.client.key.split('.').length === 3) headers.Authorization = `Bearer ${this.client.key}`;
     if (this.body !== undefined) headers['Content-Type'] = 'application/json';
     if (this.prefer.length) headers.Prefer = [...new Set(this.prefer)].join(',');
@@ -174,17 +174,17 @@ async function participantFromToken(client, token) {
   if (!token) return null;
   const tokenHash = sha256(token);
 
-  // v4에서 발급한 기존 토큰도 계속 사용할 수 있게 먼저 확인합니다.
-  const { data: legacyParticipant, error: legacyError } = await client.from('orac_participants').select('*').eq('token_hash', tokenHash).maybeSingle();
-  if (legacyError) throw legacyError;
-  if (legacyParticipant) return legacyParticipant;
+  // 기존 v4 토큰과 v4.1+ 세션을 동시에 확인해 인증 대기 시간을 줄입니다.
+  const [legacyResult, sessionResult] = await Promise.all([
+    client.from('orac_participants').select('*').eq('token_hash', tokenHash).maybeSingle(),
+    client.from('orac_participant_sessions').select('participant_id').eq('token_hash', tokenHash).maybeSingle()
+  ]);
+  if (legacyResult.error) throw legacyResult.error;
+  if (sessionResult.error) throw sessionResult.error;
+  if (legacyResult.data) return legacyResult.data;
+  if (!sessionResult.data) return null;
 
-  // v4.1부터는 브라우저마다 별도 세션을 발급합니다. 새 브라우저에서
-  // 다시 등록해도 기존 브라우저의 토큰을 교체하거나 만료시키지 않습니다.
-  const { data: session, error: sessionError } = await client.from('orac_participant_sessions').select('participant_id').eq('token_hash', tokenHash).maybeSingle();
-  if (sessionError) throw sessionError;
-  if (!session) return null;
-  const { data: participant, error } = await client.from('orac_participants').select('*').eq('id', session.participant_id).maybeSingle();
+  const { data: participant, error } = await client.from('orac_participants').select('*').eq('id', sessionResult.data.participant_id).maybeSingle();
   if (error) throw error;
   return participant;
 }
@@ -195,10 +195,22 @@ async function summaries(client) {
   if (error) throw error;
   return data || [];
 }
-async function publicState(client, participantToken) {
+async function publicStatus(client) {
   const state = await gameState(client);
   const round = await currentRound(client, state.current_round_id);
-  const participant = await participantFromToken(client, participantToken);
+  return {
+    ok: true,
+    phase: state.phase,
+    round: round ? { id: round.id, roundNo: round.round_no, prompt: state.phase === 'active' ? round.prompt_text : null, startedAt: round.started_at } : null
+  };
+}
+
+async function publicState(client, participantToken) {
+  const [state, participant] = await Promise.all([
+    gameState(client),
+    participantFromToken(client, participantToken)
+  ]);
+  const round = await currentRound(client, state.current_round_id);
   let mine = null;
   if (round && participant) {
     const { data: row, error } = await client.from('orac_submissions')
@@ -231,25 +243,50 @@ async function finalizeRound(client, round) {
   if (error) throw error;
   return data;
 }
-async function adminDashboard(client) {
-  const state = await gameState(client);
-  const round = await currentRound(client, state.current_round_id);
-  const [{ data: participants, error: pError }, { data: rounds, error: rError }] = await Promise.all([
-    client.from('orac_participants').select('id,department,employee_no,name,created_at').order('created_at', { ascending: true }),
-    client.from('orac_rounds').select('*').neq('status', 'reset').order('round_no', { ascending: true })
+async function adminPulse(client) {
+  const [state, participantResult] = await Promise.all([
+    gameState(client),
+    client.from('orac_participants').select('id', { count: 'exact', head: true })
   ]);
-  if (pError) throw pError;
-  if (rError) throw rError;
+  if (participantResult.error) throw participantResult.error;
+  let submissionCount = 0;
+  if (state.current_round_id) {
+    const result = await client.from('orac_submissions').select('id', { count: 'exact', head: true }).eq('round_id', state.current_round_id);
+    if (result.error) throw result.error;
+    submissionCount = result.count || 0;
+  }
+  return {
+    ok: true,
+    phase: state.phase,
+    currentRoundId: state.current_round_id,
+    participantCount: participantResult.count || 0,
+    submissionCount,
+    updatedAt: state.updated_at || null
+  };
+}
+
+async function adminDashboard(client) {
+  // 서로 독립적인 조회는 병렬 실행하고, 현재 라운드는 이미 가져온 라운드 목록에서 찾습니다.
+  const [state, participantResult, roundResult, prompts] = await Promise.all([
+    gameState(client),
+    client.from('orac_participants').select('id,department,employee_no,name,created_at').order('created_at', { ascending: true }),
+    client.from('orac_rounds').select('*').neq('status', 'reset').order('round_no', { ascending: true }),
+    promptCatalog(client)
+  ]);
+  if (participantResult.error) throw participantResult.error;
+  if (roundResult.error) throw roundResult.error;
+  const participants = participantResult.data || [];
+  const rounds = roundResult.data || [];
+  const round = state.current_round_id ? rounds.find(item => item.id === state.current_round_id) || await currentRound(client, state.current_round_id) : null;
   let submissions = [];
   if (round) {
     const { data, error } = await client.from('orac_submissions')
       .select('id,participant_id,answer,is_correct,elapsed_ms,created_at').eq('round_id', round.id).order('id', { ascending: true });
     if (error) throw error;
-    const people = new Map((participants || []).map(p => [p.id, p]));
+    const people = new Map(participants.map(person => [person.id, person]));
     submissions = (data || []).map((row, index) => ({ ...row, order: index + 1, participant: people.get(row.participant_id) || null }));
   }
-  const prompts = await promptCatalog(client);
-  return { ok: true, phase: state.phase, round, participants: participants || [], submissions, rounds: rounds || [], prompts: prompts.map(item => item.text), promptCount: prompts.length };
+  return { ok: true, phase: state.phase, stateUpdatedAt: state.updated_at || null, round, participants, submissions, rounds, prompts: prompts.map(item => item.text), promptCount: prompts.length };
 }
 
 async function dispatch(body) {
@@ -258,8 +295,9 @@ async function dispatch(body) {
 
   if (action === 'health') {
     await gameState(client);
-    return { ok: true, service: 'chemiieum-minigame-v4.2' };
+    return { ok: true, service: 'chemiieum-minigame-v4.3' };
   }
+  if (action === 'status') return publicStatus(client);
   if (action === 'state') return publicState(client, body.participantToken);
 
   if (action === 'register') {
@@ -328,9 +366,18 @@ async function dispatch(body) {
     return { ok: true, adminToken: newAdminSession(version), expiresInHours: 8 };
   }
 
-  await assertAdmin(client, body.adminToken);
+  // 자주 호출되는 관리자 동기화는 인증과 데이터 조회를 병렬 처리합니다.
+  // 인증이 실패하면 조회 결과는 외부로 반환되지 않습니다.
+  if (action === 'adminPulse') {
+    const [, pulse] = await Promise.all([assertAdmin(client, body.adminToken), adminPulse(client)]);
+    return pulse;
+  }
+  if (action === 'adminState') {
+    const [, dashboard] = await Promise.all([assertAdmin(client, body.adminToken), adminDashboard(client)]);
+    return dashboard;
+  }
 
-  if (action === 'adminState') return adminDashboard(client);
+  await assertAdmin(client, body.adminToken);
 
   if (action === 'updateQuestions') {
     if (!Array.isArray(body.questions) || body.questions.length !== DEFAULT_PROMPTS.length) throw new Error('10개 문제를 모두 입력해 주세요.');
