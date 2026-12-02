@@ -1,0 +1,25 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)]
+  .map(match => match[1].trim())
+  .filter(Boolean);
+if (scripts.length !== 1) throw new Error(`인라인 앱 스크립트가 1개여야 합니다. 현재: ${scripts.length}`);
+new vm.Script(scripts[0], { filename: 'public/index.html:inline-app.js' });
+
+const required = [
+  '누구보다 빠르게<br>남들과는 다르게',
+  '엑셀 다운로드',
+  '게임 문제 변경',
+  '다음 라운드 준비 완료',
+  "answerTable(rows,d.phase!=='active')",
+  '내 소요 시간'
+];
+for (const text of required) {
+  if (!html.includes(text)) throw new Error(`필수 화면 요소가 없습니다: ${text}`);
+}
+for (const removed of ['내 접수 순위', '현재 접수</span>', '접수 시각</th>', 'minlength="12"']) {
+  if (html.includes(removed)) throw new Error(`제거 대상 화면 요소가 남아 있습니다: ${removed}`);
+}
+console.log('public/index.html syntax and feature checks passed');

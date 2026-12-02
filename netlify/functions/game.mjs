@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-const PROMPTS = [
+const DEFAULT_PROMPTS = [
   { key: 'year-01', text: '올해도 수고하셨습니다. 내년에는 일은 술술 풀리고 퇴근은 칼같이 하겠습니다.' },
   { key: 'year-02', text: '반짝이는 트리처럼 우리의 아이디어도 반짝반짝 빛나는 한 해였습니다.' },
   { key: 'year-03', text: '붕어빵은 머리부터, 호빵은 반으로! 따뜻하고 달콤한 연말 보내세요.' },
@@ -137,6 +137,15 @@ async function setSetting(client, key, value) {
   const { error } = await client.from('orac_settings').upsert({ key, value, updated_at: new Date().toISOString() });
   if (error) throw error;
 }
+async function promptCatalog(client) {
+  const raw = await setting(client, 'game_prompts');
+  if (!raw) return DEFAULT_PROMPTS;
+  try {
+    const values = JSON.parse(raw);
+    if (!Array.isArray(values) || values.length !== DEFAULT_PROMPTS.length || values.some(value => typeof value !== 'string' || !value.trim() || value.length > 300)) return DEFAULT_PROMPTS;
+    return values.map((text, index) => ({ key: DEFAULT_PROMPTS[index].key, text: text.trim() }));
+  } catch { return DEFAULT_PROMPTS; }
+}
 async function adminVersion(client) {
   return Number((await setting(client, 'admin_password_version')) || 0);
 }
@@ -191,16 +200,11 @@ async function publicState(client, participantToken) {
   const round = await currentRound(client, state.current_round_id);
   const participant = await participantFromToken(client, participantToken);
   let mine = null;
-  let feed = [];
-  if (round) {
-    const { data: rows, error } = await client.from('orac_submissions')
-      .select('id,participant_id,elapsed_ms,created_at').eq('round_id', round.id).order('id', { ascending: true });
+  if (round && participant) {
+    const { data: row, error } = await client.from('orac_submissions')
+      .select('elapsed_ms').eq('round_id', round.id).eq('participant_id', participant.id).maybeSingle();
     if (error) throw error;
-    feed = (rows || []).map((row, index) => ({ order: index + 1, elapsedMs: row.elapsed_ms, createdAt: row.created_at }));
-    if (participant) {
-      const index = (rows || []).findIndex(row => row.participant_id === participant.id);
-      if (index >= 0) mine = { rank: index + 1, elapsedMs: rows[index].elapsed_ms, submittedAt: rows[index].created_at };
-    }
+    if (row) mine = { elapsedMs: row.elapsed_ms };
   }
   return {
     ok: true,
@@ -208,7 +212,6 @@ async function publicState(client, participantToken) {
     participant: participant ? { department: participant.department, employeeNo: participant.employee_no, name: participant.name } : null,
     round: round ? { id: round.id, roundNo: round.round_no, prompt: state.phase === 'active' ? round.prompt_text : null, startedAt: round.started_at } : null,
     mine,
-    feed,
     summaries: state.phase === 'ended' ? await summaries(client) : []
   };
 }
@@ -245,7 +248,8 @@ async function adminDashboard(client) {
     const people = new Map((participants || []).map(p => [p.id, p]));
     submissions = (data || []).map((row, index) => ({ ...row, order: index + 1, participant: people.get(row.participant_id) || null }));
   }
-  return { ok: true, phase: state.phase, round, participants: participants || [], submissions, rounds: rounds || [], promptCount: PROMPTS.length };
+  const prompts = await promptCatalog(client);
+  return { ok: true, phase: state.phase, round, participants: participants || [], submissions, rounds: rounds || [], prompts: prompts.map(item => item.text), promptCount: prompts.length };
 }
 
 async function dispatch(body) {
@@ -254,7 +258,7 @@ async function dispatch(body) {
 
   if (action === 'health') {
     await gameState(client);
-    return { ok: true, service: 'chemiieum-minigame-v4.1' };
+    return { ok: true, service: 'chemiieum-minigame-v4.2' };
   }
   if (action === 'state') return publicState(client, body.participantToken);
 
@@ -312,9 +316,7 @@ async function dispatch(body) {
       if (error.code === '23505') throw new Error('이 라운드에는 이미 답안을 제출했습니다.');
       throw error;
     }
-    const { count, error: countError } = await client.from('orac_submissions').select('*', { count: 'exact', head: true }).eq('round_id', round.id).lte('id', data.id);
-    if (countError) throw countError;
-    return { ok: true, rank: count, elapsedMs: data.elapsed_ms };
+    return { ok: true, elapsedMs: data.elapsed_ms };
   }
 
   if (action === 'adminLogin') {
@@ -330,6 +332,14 @@ async function dispatch(body) {
 
   if (action === 'adminState') return adminDashboard(client);
 
+  if (action === 'updateQuestions') {
+    if (!Array.isArray(body.questions) || body.questions.length !== DEFAULT_PROMPTS.length) throw new Error('10개 문제를 모두 입력해 주세요.');
+    const questions = body.questions.map((value, index) => clean(value, 300, `${index + 1}번 문제`));
+    if (new Set(questions).size !== questions.length) throw new Error('같은 문장을 중복으로 저장할 수 없습니다.');
+    await setSetting(client, 'game_prompts', JSON.stringify(questions));
+    return { ok: true, prompts: questions };
+  }
+
   if (action === 'startRound') {
     const state = await gameState(client);
     if (state.phase === 'active') throw new Error('이미 진행 중인 라운드가 있습니다.');
@@ -338,8 +348,9 @@ async function dispatch(body) {
     const { data: usedRows, error: usedError } = await client.from('orac_rounds').select('prompt_key').in('status', ['active', 'completed']);
     if (usedError) throw usedError;
     const used = new Set((usedRows || []).map(row => row.prompt_key));
-    const available = PROMPTS.filter(item => !used.has(item.key));
-    if (!available.length) throw new Error('준비된 10개 문제를 모두 사용했습니다. 게임을 종료하거나 전체 라운드를 초기화해 주세요.');
+    const prompts = await promptCatalog(client);
+    const available = prompts.filter(item => !used.has(item.key));
+    if (!available.length) throw new Error(`준비된 ${prompts.length}개 문제를 모두 사용했습니다. 게임을 종료하거나 전체 라운드를 초기화해 주세요.`);
     const prompt = available[crypto.randomInt(available.length)];
     const { data: lastRound, error: lastError } = await client.from('orac_rounds').select('round_no').order('round_no', { ascending: false }).limit(1);
     if (lastError) throw lastError;
@@ -406,7 +417,7 @@ async function dispatch(body) {
   if (action === 'changePassword') {
     const currentPassword = String(body.currentPassword || '');
     const newPassword = String(body.newPassword || '');
-    if (newPassword.length < 12 || newPassword.length > 128) throw new Error('새 비밀번호는 12자 이상 128자 이하로 입력해 주세요.');
+    if (!newPassword || newPassword.length > 128) throw new Error('새 비밀번호를 입력해 주세요.');
     if (safeEqual(currentPassword, newPassword)) throw new Error('현재 비밀번호와 다른 새 비밀번호를 입력해 주세요.');
     const storedHash = await setting(client, 'admin_password_hash');
     const valid = storedHash ? verifyPassword(currentPassword, storedHash) : safeEqual(currentPassword, requireEnv('ORAC_ADMIN_PASSWORD', 8));

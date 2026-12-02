@@ -1,11 +1,14 @@
 {
-  "name": "chemiieum-minigame-v4-1",
-  "version": "4.1.0",
+  "name": "chemiieum-minigame-v4-2",
+  "version": "4.2.0",
   "private": true,
   "type": "module",
   "description": "케미이음 미니게임 Netlify Functions + Supabase",
   "dependencies": {},
   "engines": {
     "node": ">=20"
+  },
+  "scripts": {
+    "check": "node --check netlify/functions/game.mjs && node scripts/check-public.mjs && node scripts/check-server-behavior.mjs"
   }
 }
