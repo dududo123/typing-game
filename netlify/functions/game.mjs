@@ -1,30 +1,435 @@
-import {createHash,createHmac,timingSafeEqual} from 'node:crypto';
-import QRCode from 'qrcode';
-const env=process.env, ttl=43200;
-const equal=(a,b)=>timingSafeEqual(createHash('sha256').update(a).digest(),createHash('sha256').update(b).digest());
-const sign=s=>createHmac('sha256',env.ORAC_SESSION_SECRET).update(s).digest('hex');
-const actions=new Set(['login','logout','join','status','submit','start','close','next','adminState','people','qr']);
-const admin=new Set(['start','close','next','adminState','people','qr']);
-const out=(o,statusCode=200,c)=>({statusCode,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...(c?{'Set-Cookie':c}:{})},body:JSON.stringify(o)});
-function token(kind,id){const s=kind+'.'+id+'.'+(Date.now()+ttl*1000);return s+'.'+sign(s);}
-function read(e,kind){const prefix='orac_v3_'+kind+'=';const c=(e.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(prefix));if(!c)return null;const p=c.slice(prefix.length).split('.');if(p.length!==4||p[0]!==kind||!p[1]||!/^\d+$/.test(p[2])||Number(p[2])<=Date.now()||!equal(p[3],sign(p.slice(0,3).join('.'))))return null;return p[1];}
-const cookie=(e,k,v,age=ttl)=>`orac_v3_${k}=${v}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(e.headers.host||'')?'':'; Secure'}`;
-export async function handler(e){try{
- if(e.httpMethod!=='POST')return out({error:'invalid'},405);
- if(!e.headers['content-type']?.startsWith('application/json')||e.headers['sec-fetch-site']==='cross-site')return out({error:'invalid'},403);
- if(!env.SUPABASE_URL||!env.SUPABASE_SECRET_KEY||!(env.ORAC_ADMIN_PASSWORD?.length>=16)||!(env.ORAC_SESSION_SECRET?.length>=32))return out({error:'config'},503);
- if(!e.body||e.body.length>6000)return out({error:'invalid'},400);
- let b;try{b=JSON.parse(e.body);}catch{return out({error:'invalid'},400);}
- const a=b?.action;if(!actions.has(a))return out({error:'invalid'},400);
- if(a==='login'){if(typeof b.password!=='string'||!equal(b.password,env.ORAC_ADMIN_PASSWORD))return out({error:'password'},401);return out({ok:true},200,cookie(e,'admin',token('admin','host')));}
- if(a==='logout')return out({ok:true},200,cookie(e,'admin','',0));
- if(admin.has(a)&&!read(e,'admin'))return out({error:'admin'},401);
- if(a==='qr'){const site=env.ORAC_PUBLIC_URL||env.URL;if(!site)return out({error:'config'},503);const u=new URL(site);if(u.protocol!=='https:'||u.username||u.password)return out({error:'config'},503);u.pathname='/';u.search='';u.hash='';return out({url:u.href,image:await QRCode.toDataURL(u.href,{width:360,margin:4,errorCorrectionLevel:'M'})});}
- const d={};
- if(a==='join'){for(const k of ['dept','emp','name']){if(typeof b[k]!=='string'||b[k].includes('\0'))return out({error:'fields'},400);d[k]=b[k].trim().normalize('NFC');}const id=read(e,'player');if(id)d.existing=id;}
- if(a==='submit'||a==='status'){d.player=read(e,'player');if(!d.player)return out({error:'session'},401);if(a==='submit'){if(typeof b.answer!=='string'||b.answer.includes('\0')||typeof b.round!=='string')return out({error:'fields'},400);d.answer=b.answer.normalize('NFC');d.round=b.round;}}
- const res=await fetch(env.SUPABASE_URL.replace(/\/$/,'')+'/rest/v1/rpc/orac_v3_action',{method:'POST',headers:{apikey:env.SUPABASE_SECRET_KEY,'Content-Type':'application/json'},body:JSON.stringify({a,d}),signal:AbortSignal.timeout(8000)});
- if(!res.ok)return out({error:'database'},502);const v=await res.json();
- if(a==='join'&&v.id)return out({ok:true},200,cookie(e,'player',token('player',v.id)));
- return out(v,v.error?409:200);
- }catch{return out({error:'network'},503);}}
+import crypto from 'node:crypto';
+
+const PROMPTS = [
+  { key: 'year-01', text: '올해도 수고하셨습니다. 내년에는 일은 술술 풀리고 퇴근은 칼같이 하겠습니다.' },
+  { key: 'year-02', text: '반짝이는 트리처럼 우리의 아이디어도 반짝반짝 빛나는 한 해였습니다.' },
+  { key: 'year-03', text: '붕어빵은 머리부터, 호빵은 반으로! 따뜻하고 달콤한 연말 보내세요.' },
+  { key: 'year-04', text: '함께여서 든든했고, 같이여서 즐거웠던 우리의 2026년을 기억하겠습니다.' },
+  { key: 'year-05', text: '산타 할아버지도 놀랄 만큼 빠르고 정확하게 이 문장을 입력해 주세요!' },
+  { key: 'year-06', text: '회의는 짧게, 칭찬은 길게, 웃음은 크게! 새해에도 잘 부탁드립니다.' },
+  { key: 'year-07', text: '눈꽃처럼 특별한 순간들이 차곡차곡 쌓이는 행복한 연말 되세요.' },
+  { key: 'year-08', text: '케미가 통하면 일이 즐겁고, 마음을 이으면 내일이 더 기대됩니다.' },
+  { key: 'year-09', text: '다사다난했던 한 해의 마침표를 찍고, 설레는 새 출발을 준비합니다.' },
+  { key: 'year-10', text: '우리의 멋진 팀워크에 박수를! 내년에도 건강하고 행복하게 함께해요.' }
+];
+
+const JSON_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff'
+};
+
+function response(statusCode, body) {
+  return { statusCode, headers: JSON_HEADERS, body: JSON.stringify(body) };
+}
+function fail(statusCode, message, code = 'REQUEST_FAILED') {
+  return response(statusCode, { ok: false, code, message });
+}
+function requireEnv(name, minLength = 1) {
+  const value = process.env[name] || '';
+  if (value.length < minLength) throw new Error(`서버 환경 변수 ${name}을(를) 확인하세요.`);
+  return value;
+}
+class RestQuery {
+  constructor(client, table) { this.client = client; this.table = table; this.method = 'GET'; this.params = new URLSearchParams(); this.body = undefined; this.mode = 'many'; this.head = false; this.countRequested = false; this.prefer = []; }
+  select(columns = '*', options = {}) { this.params.set('select', columns); if (options.count) { this.countRequested = true; this.prefer.push(`count=${options.count}`); } if (options.head) { this.head = true; this.method = 'HEAD'; } return this; }
+  insert(value) { this.method = 'POST'; this.body = value; this.prefer.push('return=representation'); return this; }
+  update(value) { this.method = 'PATCH'; this.body = value; this.prefer.push('return=representation'); return this; }
+  upsert(value) { this.method = 'POST'; this.body = value; this.prefer.push('resolution=merge-duplicates', 'return=representation'); return this; }
+  delete() { this.method = 'DELETE'; this.prefer.push('return=representation'); return this; }
+  eq(column, value) { this.params.append(column, `eq.${value}`); return this; }
+  neq(column, value) { this.params.append(column, `neq.${value}`); return this; }
+  lte(column, value) { this.params.append(column, `lte.${value}`); return this; }
+  gte(column, value) { this.params.append(column, `gte.${value}`); return this; }
+  in(column, values) { this.params.append(column, `in.(${values.map(String).join(',')})`); return this; }
+  not(column, operator, value) { this.params.append(column, `not.${operator}.${value}`); return this; }
+  order(column, options = {}) { this.params.set('order', `${column}.${options.ascending === false ? 'desc' : 'asc'}`); return this; }
+  limit(value) { this.params.set('limit', String(value)); return this; }
+  single() { this.mode = 'single'; return this; }
+  maybeSingle() { this.mode = 'maybeSingle'; this.params.set('limit', '1'); return this; }
+  then(resolve, reject) { return this.execute().then(resolve, reject); }
+  async execute() {
+    const query = this.params.toString();
+    const url = `${this.client.url}/rest/v1/${encodeURIComponent(this.table)}${query ? `?${query}` : ''}`;
+    const headers = { apikey: this.client.key, Accept: 'application/json' };
+    // Legacy service_role keys are JWTs and can be used as a Bearer token.
+    // New sb_secret_ keys authenticate through the apikey header and are not JWTs.
+    if (this.client.key.split('.').length === 3) headers.Authorization = `Bearer ${this.client.key}`;
+    if (this.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (this.prefer.length) headers.Prefer = [...new Set(this.prefer)].join(',');
+    try {
+      const res = await fetch(url, { method: this.method, headers, body: this.body === undefined ? undefined : JSON.stringify(this.body) });
+      const text = this.head ? '' : await res.text();
+      const parsed = text ? JSON.parse(text) : null;
+      if (!res.ok) return { data: null, error: parsed || { message: `Supabase 요청 실패 (${res.status})` }, count: null };
+      let data = parsed;
+      if (this.mode === 'single') {
+        if (!Array.isArray(parsed) || parsed.length !== 1) return { data: null, error: { message: '요청한 데이터 한 건을 찾지 못했습니다.', code: 'PGRST116' }, count: null };
+        data = parsed[0];
+      } else if (this.mode === 'maybeSingle') data = Array.isArray(parsed) ? (parsed[0] || null) : parsed;
+      let count = null;
+      if (this.countRequested) {
+        const range = res.headers.get('content-range') || '';
+        const match = range.match(/\/(\d+|\*)$/);
+        count = match && match[1] !== '*' ? Number(match[1]) : null;
+      }
+      return { data, error: null, count };
+    } catch (error) { return { data: null, error: { message: error.message, code: 'FETCH_ERROR' }, count: null }; }
+  }
+}
+function db() {
+  const url = requireEnv('SUPABASE_URL').replace(/\/$/, '');
+  const key = requireEnv('SUPABASE_SECRET_KEY', 20);
+  return { url, key, from(table) { return new RestQuery(this, table); } };
+}
+function clean(value, max, label) {
+  const text = String(value ?? '').trim();
+  if (!text || text.length > max) throw new Error(`${label}을(를) 확인해 주세요.`);
+  return text;
+}
+function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+function safeEqual(a, b) {
+  const aa = Buffer.from(sha256(a));
+  const bb = Buffer.from(sha256(b));
+  return crypto.timingSafeEqual(aa, bb);
+}
+function encode(data) {
+  return Buffer.from(JSON.stringify(data)).toString('base64url');
+}
+function signSession(payload) {
+  const encoded = encode(payload);
+  const sig = crypto.createHmac('sha256', requireEnv('ORAC_SESSION_SECRET', 32)).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+function readSession(token) {
+  try {
+    const [encoded, sig] = String(token || '').split('.');
+    if (!encoded || !sig) return null;
+    const expected = crypto.createHmac('sha256', requireEnv('ORAC_SESSION_SECRET', 32)).update(encoded).digest('base64url');
+    if (!safeEqual(sig, expected)) return null;
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (payload.role !== 'admin' || Number(payload.exp) < Date.now()) return null;
+    return payload;
+  } catch { return null; }
+}
+function passwordHash(password) {
+  const salt = crypto.randomBytes(18);
+  const hash = crypto.scryptSync(password, salt, 64);
+  return `scrypt$${salt.toString('base64url')}$${hash.toString('base64url')}`;
+}
+function verifyPassword(password, encoded) {
+  try {
+    const [kind, saltText, hashText] = String(encoded || '').split('$');
+    if (kind !== 'scrypt' || !saltText || !hashText) return false;
+    const actual = crypto.scryptSync(password, Buffer.from(saltText, 'base64url'), 64);
+    const expected = Buffer.from(hashText, 'base64url');
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch { return false; }
+}
+async function setting(client, key) {
+  const { data, error } = await client.from('orac_settings').select('value').eq('key', key).maybeSingle();
+  if (error) throw error;
+  return data?.value ?? null;
+}
+async function setSetting(client, key, value) {
+  const { error } = await client.from('orac_settings').upsert({ key, value, updated_at: new Date().toISOString() });
+  if (error) throw error;
+}
+async function adminVersion(client) {
+  return Number((await setting(client, 'admin_password_version')) || 0);
+}
+async function assertAdmin(client, token) {
+  const session = readSession(token);
+  if (!session) throw Object.assign(new Error('관리자 로그인이 필요합니다.'), { statusCode: 401 });
+  const version = await adminVersion(client);
+  if (Number(session.version) !== version) throw Object.assign(new Error('비밀번호가 변경되어 다시 로그인해야 합니다.'), { statusCode: 401 });
+  return session;
+}
+function newAdminSession(version) {
+  return signSession({ role: 'admin', version, exp: Date.now() + 8 * 60 * 60 * 1000 });
+}
+async function gameState(client) {
+  const { data, error } = await client.from('orac_game_state').select('*').eq('id', 1).single();
+  if (error) throw error;
+  return data;
+}
+async function currentRound(client, id) {
+  if (!id) return null;
+  const { data, error } = await client.from('orac_rounds').select('*').eq('id', id).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+async function participantFromToken(client, token) {
+  if (!token) return null;
+  const tokenHash = sha256(token);
+
+  // v4에서 발급한 기존 토큰도 계속 사용할 수 있게 먼저 확인합니다.
+  const { data: legacyParticipant, error: legacyError } = await client.from('orac_participants').select('*').eq('token_hash', tokenHash).maybeSingle();
+  if (legacyError) throw legacyError;
+  if (legacyParticipant) return legacyParticipant;
+
+  // v4.1부터는 브라우저마다 별도 세션을 발급합니다. 새 브라우저에서
+  // 다시 등록해도 기존 브라우저의 토큰을 교체하거나 만료시키지 않습니다.
+  const { data: session, error: sessionError } = await client.from('orac_participant_sessions').select('participant_id').eq('token_hash', tokenHash).maybeSingle();
+  if (sessionError) throw sessionError;
+  if (!session) return null;
+  const { data: participant, error } = await client.from('orac_participants').select('*').eq('id', session.participant_id).maybeSingle();
+  if (error) throw error;
+  return participant;
+}
+async function summaries(client) {
+  const { data, error } = await client.from('orac_rounds')
+    .select('id,round_no,prompt_text,status,started_at,ended_at,winner_department,winner_name,winner_elapsed_ms')
+    .eq('status', 'completed').order('round_no', { ascending: true });
+  if (error) throw error;
+  return data || [];
+}
+async function publicState(client, participantToken) {
+  const state = await gameState(client);
+  const round = await currentRound(client, state.current_round_id);
+  const participant = await participantFromToken(client, participantToken);
+  let mine = null;
+  let feed = [];
+  if (round) {
+    const { data: rows, error } = await client.from('orac_submissions')
+      .select('id,participant_id,elapsed_ms,created_at').eq('round_id', round.id).order('id', { ascending: true });
+    if (error) throw error;
+    feed = (rows || []).map((row, index) => ({ order: index + 1, elapsedMs: row.elapsed_ms, createdAt: row.created_at }));
+    if (participant) {
+      const index = (rows || []).findIndex(row => row.participant_id === participant.id);
+      if (index >= 0) mine = { rank: index + 1, elapsedMs: rows[index].elapsed_ms, submittedAt: rows[index].created_at };
+    }
+  }
+  return {
+    ok: true,
+    phase: state.phase,
+    participant: participant ? { department: participant.department, employeeNo: participant.employee_no, name: participant.name } : null,
+    round: round ? { id: round.id, roundNo: round.round_no, prompt: state.phase === 'active' ? round.prompt_text : null, startedAt: round.started_at } : null,
+    mine,
+    feed,
+    summaries: state.phase === 'ended' ? await summaries(client) : []
+  };
+}
+async function finalizeRound(client, round) {
+  if (!round || round.status === 'completed') return round;
+  const { data: winnerRows, error: winnerError } = await client.from('orac_submissions')
+    .select('id,participant_id,elapsed_ms').eq('round_id', round.id).eq('is_correct', true).order('id', { ascending: true }).limit(1);
+  if (winnerError) throw winnerError;
+  const winner = winnerRows?.[0] || null;
+  let patch = { status: 'completed', ended_at: new Date().toISOString(), winner_submission_id: null, winner_department: null, winner_employee_no: null, winner_name: null, winner_elapsed_ms: null };
+  if (winner) {
+    const { data: person, error } = await client.from('orac_participants').select('department,employee_no,name').eq('id', winner.participant_id).single();
+    if (error) throw error;
+    patch = { ...patch, winner_submission_id: winner.id, winner_department: person.department, winner_employee_no: person.employee_no, winner_name: person.name, winner_elapsed_ms: winner.elapsed_ms };
+  }
+  const { data, error } = await client.from('orac_rounds').update(patch).eq('id', round.id).select('*').single();
+  if (error) throw error;
+  return data;
+}
+async function adminDashboard(client) {
+  const state = await gameState(client);
+  const round = await currentRound(client, state.current_round_id);
+  const [{ data: participants, error: pError }, { data: rounds, error: rError }] = await Promise.all([
+    client.from('orac_participants').select('id,department,employee_no,name,created_at').order('created_at', { ascending: true }),
+    client.from('orac_rounds').select('*').neq('status', 'reset').order('round_no', { ascending: true })
+  ]);
+  if (pError) throw pError;
+  if (rError) throw rError;
+  let submissions = [];
+  if (round) {
+    const { data, error } = await client.from('orac_submissions')
+      .select('id,participant_id,answer,is_correct,elapsed_ms,created_at').eq('round_id', round.id).order('id', { ascending: true });
+    if (error) throw error;
+    const people = new Map((participants || []).map(p => [p.id, p]));
+    submissions = (data || []).map((row, index) => ({ ...row, order: index + 1, participant: people.get(row.participant_id) || null }));
+  }
+  return { ok: true, phase: state.phase, round, participants: participants || [], submissions, rounds: rounds || [], promptCount: PROMPTS.length };
+}
+
+async function dispatch(body) {
+  const client = db();
+  const action = String(body.action || 'state');
+
+  if (action === 'health') {
+    await gameState(client);
+    return { ok: true, service: 'chemiieum-minigame-v4.1' };
+  }
+  if (action === 'state') return publicState(client, body.participantToken);
+
+  if (action === 'register') {
+    const department = clean(body.department, 60, '부서');
+    const employeeNo = clean(body.employeeNo, 40, '사번');
+    const name = clean(body.name, 40, '이름');
+    const token = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256(token);
+    const { data: existing, error: findError } = await client.from('orac_participants').select('id,department,employee_no,name').eq('employee_no', employeeNo).maybeSingle();
+    if (findError) throw findError;
+    let participant = existing;
+    let reconnected = false;
+
+    if (existing) {
+      if (existing.department !== department || existing.name !== name) {
+        throw Object.assign(new Error('이미 등록된 사번입니다. 처음 등록한 부서와 이름을 동일하게 입력해 주세요.'), { statusCode: 409, code: 'IDENTITY_MISMATCH' });
+      }
+      reconnected = true;
+    } else {
+      const { data, error } = await client.from('orac_participants').insert({ department, employee_no: employeeNo, name, token_hash: tokenHash }).select('id,department,employee_no,name').single();
+      if (error) throw error;
+      participant = data;
+    }
+
+    // 같은 참가자가 여러 브라우저에서 동시에 접속할 수 있도록 토큰을
+    // 참가자 행에 덮어쓰지 않고 세션 행으로 추가합니다.
+    const { error: sessionError } = await client.from('orac_participant_sessions').insert({ participant_id: participant.id, token_hash: tokenHash });
+    if (sessionError) throw sessionError;
+    return {
+      ok: true,
+      participantToken: token,
+      reconnected,
+      participant: { department: participant.department, employeeNo: participant.employee_no, name: participant.name }
+    };
+  }
+
+  if (action === 'submit') {
+    const answer = String(body.answer ?? '');
+    if (!answer || answer.length > 1000) throw new Error('답안을 확인해 주세요.');
+    const participant = await participantFromToken(client, body.participantToken);
+    if (!participant) throw Object.assign(new Error('참가자 등록을 다시 해 주세요.'), { statusCode: 401 });
+    const state = await gameState(client);
+    if (state.phase !== 'active' || !state.current_round_id) throw new Error('현재 답안을 접수하는 라운드가 아닙니다.');
+    const round = await currentRound(client, state.current_round_id);
+    const elapsedMs = Math.max(0, Date.now() - new Date(round.started_at).getTime());
+    const { data, error } = await client.from('orac_submissions').insert({
+      round_id: round.id,
+      participant_id: participant.id,
+      answer,
+      is_correct: answer === round.prompt_text,
+      elapsed_ms: elapsedMs
+    }).select('id,elapsed_ms,created_at').single();
+    if (error) {
+      if (error.code === '23505') throw new Error('이 라운드에는 이미 답안을 제출했습니다.');
+      throw error;
+    }
+    const { count, error: countError } = await client.from('orac_submissions').select('*', { count: 'exact', head: true }).eq('round_id', round.id).lte('id', data.id);
+    if (countError) throw countError;
+    return { ok: true, rank: count, elapsedMs: data.elapsed_ms };
+  }
+
+  if (action === 'adminLogin') {
+    const password = String(body.password || '');
+    const storedHash = await setting(client, 'admin_password_hash');
+    const valid = storedHash ? verifyPassword(password, storedHash) : safeEqual(password, requireEnv('ORAC_ADMIN_PASSWORD', 8));
+    if (!valid) throw Object.assign(new Error('관리자 비밀번호가 올바르지 않습니다.'), { statusCode: 401 });
+    const version = await adminVersion(client);
+    return { ok: true, adminToken: newAdminSession(version), expiresInHours: 8 };
+  }
+
+  await assertAdmin(client, body.adminToken);
+
+  if (action === 'adminState') return adminDashboard(client);
+
+  if (action === 'startRound') {
+    const state = await gameState(client);
+    if (state.phase === 'active') throw new Error('이미 진행 중인 라운드가 있습니다.');
+    if (state.phase === 'ended') throw new Error('게임이 종료되었습니다. 전체 라운드 초기화 후 새 게임을 시작해 주세요.');
+    if (state.phase === 'closed') throw new Error('먼저 다음 라운드 대기 버튼을 눌러 주세요.');
+    const { data: usedRows, error: usedError } = await client.from('orac_rounds').select('prompt_key').in('status', ['active', 'completed']);
+    if (usedError) throw usedError;
+    const used = new Set((usedRows || []).map(row => row.prompt_key));
+    const available = PROMPTS.filter(item => !used.has(item.key));
+    if (!available.length) throw new Error('준비된 10개 문제를 모두 사용했습니다. 게임을 종료하거나 전체 라운드를 초기화해 주세요.');
+    const prompt = available[crypto.randomInt(available.length)];
+    const { data: lastRound, error: lastError } = await client.from('orac_rounds').select('round_no').order('round_no', { ascending: false }).limit(1);
+    if (lastError) throw lastError;
+    const roundNo = (lastRound?.[0]?.round_no || 0) + 1;
+    const { data: round, error } = await client.from('orac_rounds').insert({ round_no: roundNo, prompt_key: prompt.key, prompt_text: prompt.text, status: 'active', started_at: new Date().toISOString() }).select('*').single();
+    if (error) throw error;
+    const { error: stateError } = await client.from('orac_game_state').update({ phase: 'active', current_round_id: round.id, updated_at: new Date().toISOString() }).eq('id', 1);
+    if (stateError) throw stateError;
+    return { ok: true, round };
+  }
+
+  if (action === 'closeRound') {
+    const state = await gameState(client);
+    const round = await currentRound(client, state.current_round_id);
+    if (!round) throw new Error('마감할 라운드가 없습니다.');
+    const closed = await finalizeRound(client, round);
+    const { error } = await client.from('orac_game_state').update({ phase: 'closed', updated_at: new Date().toISOString() }).eq('id', 1);
+    if (error) throw error;
+    return { ok: true, round: closed };
+  }
+
+  if (action === 'nextRoundWait') {
+    const state = await gameState(client);
+    const round = await currentRound(client, state.current_round_id);
+    if (round?.status === 'active') await finalizeRound(client, round);
+    const { error } = await client.from('orac_game_state').update({ phase: 'waiting', current_round_id: null, updated_at: new Date().toISOString() }).eq('id', 1);
+    if (error) throw error;
+    return { ok: true };
+  }
+
+  if (action === 'resetCurrentRound') {
+    const state = await gameState(client);
+    if (!state.current_round_id) throw new Error('초기화할 현재 라운드가 없습니다.');
+    const { error: stateError } = await client.from('orac_game_state').update({ phase: 'waiting', current_round_id: null, updated_at: new Date().toISOString() }).eq('id', 1);
+    if (stateError) throw stateError;
+    const { error } = await client.from('orac_rounds').delete().eq('id', state.current_round_id);
+    if (error) throw error;
+    return { ok: true };
+  }
+
+  if (action === 'resetAllRounds') {
+    const { error: stateError } = await client.from('orac_game_state').update({ phase: 'waiting', current_round_id: null, updated_at: new Date().toISOString() }).eq('id', 1);
+    if (stateError) throw stateError;
+    const { error } = await client.from('orac_rounds').delete().gte('round_no', 1);
+    if (error) throw error;
+    return { ok: true };
+  }
+
+  if (action === 'endGame') {
+    const state = await gameState(client);
+    const round = await currentRound(client, state.current_round_id);
+    if (round?.status === 'active') await finalizeRound(client, round);
+    const { error } = await client.from('orac_game_state').update({ phase: 'ended', updated_at: new Date().toISOString() }).eq('id', 1);
+    if (error) throw error;
+    return { ok: true, summaries: await summaries(client) };
+  }
+
+  if (action === 'resetParticipants') {
+    const { error } = await client.from('orac_participants').delete().not('id', 'is', null);
+    if (error) throw error;
+    return { ok: true };
+  }
+
+  if (action === 'changePassword') {
+    const currentPassword = String(body.currentPassword || '');
+    const newPassword = String(body.newPassword || '');
+    if (newPassword.length < 12 || newPassword.length > 128) throw new Error('새 비밀번호는 12자 이상 128자 이하로 입력해 주세요.');
+    if (safeEqual(currentPassword, newPassword)) throw new Error('현재 비밀번호와 다른 새 비밀번호를 입력해 주세요.');
+    const storedHash = await setting(client, 'admin_password_hash');
+    const valid = storedHash ? verifyPassword(currentPassword, storedHash) : safeEqual(currentPassword, requireEnv('ORAC_ADMIN_PASSWORD', 8));
+    if (!valid) throw Object.assign(new Error('현재 관리자 비밀번호가 올바르지 않습니다.'), { statusCode: 401 });
+    const version = (await adminVersion(client)) + 1;
+    await setSetting(client, 'admin_password_hash', passwordHash(newPassword));
+    await setSetting(client, 'admin_password_version', String(version));
+    return { ok: true, adminToken: newAdminSession(version) };
+  }
+
+  throw Object.assign(new Error('지원하지 않는 요청입니다.'), { statusCode: 404 });
+}
+
+export async function handler(event) {
+  if (event.httpMethod === 'OPTIONS') return response(204, {});
+  if (event.httpMethod !== 'POST') return fail(405, 'POST 요청만 사용할 수 있습니다.', 'METHOD_NOT_ALLOWED');
+  try {
+    const body = JSON.parse(event.body || '{}');
+    return response(200, await dispatch(body));
+  } catch (error) {
+    console.error('game function error', { message: error?.message, code: error?.code, details: error?.details });
+    const status = Number(error?.statusCode) || 400;
+    const setupHint = ['42P01', 'PGRST205'].includes(error?.code) ? ' 기존 v4 사이트는 Supabase에서 migration_v4_1.sql을, 새 설치는 setup.sql을 실행했는지 확인해 주세요.' : '';
+    return fail(status, `${error?.message || '요청을 처리하지 못했습니다.'}${setupHint}`, error?.code || 'REQUEST_FAILED');
+  }
+}

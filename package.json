@@ -1,10 +1,11 @@
 {
-  "name": "orac-typing-v3",
+  "name": "chemiieum-minigame-v4-1",
+  "version": "4.1.0",
   "private": true,
+  "type": "module",
+  "description": "케미이음 미니게임 Netlify Functions + Supabase",
+  "dependencies": {},
   "engines": {
-    "node": "22.x"
-  },
-  "dependencies": {
-    "qrcode": "1.5.4"
+    "node": ">=20"
   }
 }

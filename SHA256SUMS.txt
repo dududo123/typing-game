@@ -1,0 +1,16 @@
+c357cbf647d05877ca32e49c39d32be1346b048b6e23190c6efd2c7da3e7eafb  ./README.md
+6d92287d323b48224fc284ef35ad273bbbf9c4bacb58443698edd514eb1bf9cd  ./migration_v4.sql
+71eceb8112a0f3f4e78bde5d7856ba9c0eb4be55865f237a5100dedf72887e8d  ./migration_v4_1.sql
+b1b252802f07ec519c0ee2de961e371311992f08959aa5fecfc803ff7682073b  ./netlify.toml
+185d3e8e2f6fb8f5a35d6b9df4954ca6a1133c56ac3f10a8543c84969a8a10e7  ./netlify/functions/game.mjs
+770766d7df88ecd9df0ed58cc3582e5a6a80b1a4f1180f3dc7c5f0db0c693d4a  ./package-lock.json
+a8224576c9cdf467151cb18b8188ac2511fb604138d0c5d9cc9ad25d7cdfaa1c  ./package.json
+b125b77cd1bebc3b2482de2328db53f0d44e5d2ce64d63854bf4ea189efa6e50  ./public/assets/a.webp
+6b8644d7b2f8bd7c1b8e8b5d326fe0ba7348abe646016cdb957bdb243cea4aa1  ./public/assets/c.webp
+dc26d05f5afafb269ef89b0ccbd788baea771db203c44f535b3bf293a61eccb4  ./public/assets/o.webp
+fc5dc4a1898be521cf4699c4d8321cdb3d3735cb2d71677c79d1d3c0dd5c3012  ./public/assets/orac-login.webp
+74a8a7d097d4b4b603d4cc8e0800f6a40f73484a05558637d3bd77fa69b1dc0f  ./public/assets/orac-start.webp
+727513c3a470494db620d54b80f04d09e10d084d4a243df585c51d68f129bb0b  ./public/assets/orac-waiting.webp
+2cb20c9c7ff3ed45e8671176e8ef8d809e73f89c780db7caefc826d28a848847  ./public/assets/r.webp
+e043a8124811a6a6d64cbf4e1eb9488e81745727095c8659a8f510a023cca0cf  ./public/index.html
+6d92287d323b48224fc284ef35ad273bbbf9c4bacb58443698edd514eb1bf9cd  ./setup.sql
