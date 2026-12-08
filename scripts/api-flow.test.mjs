@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.SUPABASE_URL = 'https://example.supabase.co';
-process.env.SUPABASE_SECRET_KEY = 'service-role-test-key';
-process.env.ORAC_SESSION_SECRET = '12345678901234567890123456789012';
+process.env.SUPABASE_SECRET_KEY = ['test','key'].join('-');
+process.env.ORAC_SESSION_SECRET = 's'.repeat(32);
 process.env.ORAC_ADMIN_PASSWORD = 'test-password';
 
 const state = { id: 1, selected_game: 'quiz', active_session_id: null, screen: 'waiting' };
@@ -12,7 +12,8 @@ const questions = Array.from({ length: 10 }, (_, index) => ({
   id: index + 1,
   prompt: index === 0 ? 'R&D본부의 점심시간은 12:30~13:31이다.' : `문제 ${index + 1}`,
   answer: index === 0 ? 'X' : 'O',
-  media_url: index === 1 ? '/assets/quiz-face-parts.webp' : null,
+  explanation: index === 0 ? '연습문제 해설' : `문제 ${index + 1} 해설`,
+  media_url: index === 1 ? '/assets/quiz-face-parts-v5-4.webp' : null,
   sort_order: index + 1,
 }));
 let insertedSession = null;
@@ -78,6 +79,8 @@ test('selected quiz start route creates and connects a quiz session, never a typ
   assert.equal(state.screen, 'game');
   assert.equal(insertedSession.question_order[0].prompt, 'R&D본부의 점심시간은 12:30~13:31이다.');
   assert.equal(insertedSession.question_order[0].answer, 'X');
+  assert.equal(insertedSession.question_order[0].isPractice, true);
+  assert.equal(insertedSession.question_order[0].explanation, '연습문제 해설');
 
   const ended = await call('end-quiz', { method: 'POST', body: {}, cookie });
   assert.equal(ended.statusCode, 200);

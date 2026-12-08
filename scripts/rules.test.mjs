@@ -26,7 +26,14 @@ function applyTieVote(candidateIds, points, votes) {
   for(const vote of votes) if(candidates.has(vote.id)&&scoring.has(vote.choice)) points[vote.id]=(points[vote.id]||0)+1;
   return points;
 }
-function quizScore(order, answers) { return answers.filter(a=>order[a.question]?.answer===a.choice).length; }
+function quizScore(order, answers) { return answers.filter(a=>a.question!==0&&order[a.question]?.answer===a.choice).length; }
+function typingPhase(round, now) {
+  const starts = Date.parse(round.starts_at), ends = Date.parse(round.ends_at);
+  if (round.status === 'closed') return 'result';
+  if (now < starts) return 'countdown';
+  if (now <= ends) return 'typing';
+  return 'awaiting_close';
+}
 
 test('10-question majority scoring and non-response',()=>{
   const result=score(['p1','p2','p3'],[{id:'p1',question:0,choice:'A'},{id:'p2',question:0,choice:'A'},{id:'p3',question:0,choice:'B'}]);
@@ -43,6 +50,14 @@ test('only a tie crossing the third-place cutoff starts tie-break',()=>{
 test('everyone can vote but only cutoff candidates get tie points',()=>{
   assert.deepEqual(applyTieVote(['c','d'],{},[{id:'a',choice:'A'},{id:'c',choice:'A'},{id:'d',choice:'B'}]),{c:1});
 });
-test('quiz score uses configured O/X answers',()=>{
-  assert.equal(quizScore([{answer:'O'},{answer:'X'}],[{question:0,choice:'O'},{question:1,choice:'O'}]),1);
+test('quiz score excludes question 1 practice answer',()=>{
+  assert.equal(quizScore([{answer:'O'},{answer:'X'}],[{question:0,choice:'O'},{question:1,choice:'X'}]),1);
+  assert.equal(quizScore([{answer:'O'},{answer:'X'}],[{question:0,choice:'O'},{question:1,choice:'O'}]),0);
+});
+test('typing round exposes the same three-second countdown and closed result phase',()=>{
+  const start=Date.parse('2026-12-08T06:00:03.000Z');
+  const round={status:'open',starts_at:'2026-12-08T06:00:03.000Z',ends_at:'2026-12-08T06:00:33.000Z'};
+  assert.equal(typingPhase(round,start-2500),'countdown');
+  assert.equal(typingPhase(round,start+10),'typing');
+  assert.equal(typingPhase({...round,status:'closed'},start+1000),'result');
 });

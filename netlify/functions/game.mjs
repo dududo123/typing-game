@@ -7,9 +7,11 @@ const INITIAL_ADMIN_PASSWORD = process.env.ORAC_ADMIN_PASSWORD || '';
 const MAX_PARTICIPANTS = 350;
 const TELEPATHY_VOTE_MS = 12000;
 const TELEPATHY_QUESTIONS = 10;
-const QUIZ_VOTE_MS = 7000;
+const QUIZ_VOTE_MS = 11000;
 const QUIZ_QUESTIONS = 10;
+const QUIZ_SCORED_QUESTIONS = QUIZ_QUESTIONS - 1;
 const TYPING_ROUND_MS = 30000;
+const TYPING_SUBMIT_GRACE_MS = 3000;
 
 const json = (statusCode, body, headers = {}) => ({
   statusCode,
@@ -252,7 +254,13 @@ async function participantState(event) {
     const timing = timedChoicePhase(session);
     const order = Array.isArray(session.question_order) ? session.question_order : [];
     const source = order[timing.index] || null;
-    const question = source ? { id: source.id, prompt: source.prompt, mediaUrl: source.mediaUrl || null } : null;
+    const question = source ? {
+      id: source.id,
+      prompt: source.prompt,
+      mediaUrl: source.mediaUrl || null,
+      explanation: source.explanation || '',
+      isPractice: timing.index === 0 || source.isPractice === true,
+    } : null;
     let aggregate = null; let myAnswer = null; let myScore = null;
     if (timing.index >= 0) {
       const mine = await db(`rds_quiz_answers?select=choice&session_id=eq.${session.id}&question_index=eq.${timing.index}&participant_id=eq.${auth.pid}&limit=1`);
@@ -267,7 +275,7 @@ async function participantState(event) {
       myScore = await participantQuizScore(session, auth.pid);
       leaderboard = (await quizLeaderboard(session)).slice(0, 3);
     }
-    return { ...base, serverNow: Date.now(), sessionId: session.id, ...timing, question, questionNumber: timing.index + 1, totalQuestions: QUIZ_QUESTIONS, aggregate, correctAnswer: timing.phase === 'result' || timing.phase === 'finished' ? source?.answer : null, myAnswer, myScore, leaderboard };
+    return { ...base, serverNow: Date.now(), sessionId: session.id, ...timing, question, questionNumber: timing.index + 1, totalQuestions: QUIZ_QUESTIONS, scoredQuestions: QUIZ_SCORED_QUESTIONS, isPractice: timing.index === 0, aggregate, correctAnswer: timing.phase === 'result' || timing.phase === 'finished' ? source?.answer : null, explanation: timing.phase === 'result' || timing.phase === 'finished' ? source?.explanation || '' : '', myAnswer, myScore, leaderboard };
   }
 
   const rounds = await db(`rds_typing_rounds?select=*&session_id=eq.${session.id}&order=round_no.desc&limit=1`);
@@ -325,7 +333,11 @@ async function submitQuiz(event, body) {
 async function participantQuizScore(session, participantId) {
   const answers = await db(`rds_quiz_answers?select=question_index,choice&session_id=eq.${session.id}&participant_id=eq.${participantId}&limit=20`);
   const order = Array.isArray(session.question_order) ? session.question_order : [];
-  return answers.reduce((score, answer) => score + (order[Number(answer.question_index)]?.answer === answer.choice ? 1 : 0), 0);
+  return answers.reduce((score, answer) => {
+    const index = Number(answer.question_index);
+    if (index === 0) return score;
+    return score + (order[index]?.answer === answer.choice ? 1 : 0);
+  }, 0);
 }
 
 async function quizLeaderboard(session) {
@@ -335,7 +347,11 @@ async function quizLeaderboard(session) {
   ]);
   const order = Array.isArray(session.question_order) ? session.question_order : [];
   const scores = new Map(participants.map(p => [p.id, 0]));
-  for (const answer of answers) if (order[Number(answer.question_index)]?.answer === answer.choice) scores.set(answer.participant_id, (scores.get(answer.participant_id) || 0) + 1);
+  for (const answer of answers) {
+    const index = Number(answer.question_index);
+    if (index === 0) continue;
+    if (order[index]?.answer === answer.choice) scores.set(answer.participant_id, (scores.get(answer.participant_id) || 0) + 1);
+  }
   return participants.map(p => ({ id: p.id, name: p.name, department: p.department, score: scores.get(p.id) || 0, createdAt: p.created_at }))
     .sort((a, b) => b.score - a.score || String(a.createdAt).localeCompare(String(b.createdAt)));
 }
@@ -345,8 +361,11 @@ async function submitTyping(event, body) {
   const roundId = clean(body.roundId, 80); const answer = String(body.answer ?? '').slice(0, 500);
   const rounds = await db(`rds_typing_rounds?select=*&id=eq.${encodeURIComponent(roundId)}&limit=1`);
   const round = rounds[0]; const now = Date.now();
-  if (!round || round.status !== 'open' || now < Date.parse(round.starts_at) || now > Date.parse(round.ends_at)) throw Object.assign(new Error('답안 접수 시간이 아닙니다.'), { statusCode: 409 });
-  const elapsed = Math.max(0, now - Date.parse(round.starts_at));
+  const startsAt = Date.parse(round?.starts_at || 0);
+  const endsAt = Date.parse(round?.ends_at || 0);
+  if (!round || round.status !== 'open' || now < startsAt || now > endsAt + TYPING_SUBMIT_GRACE_MS) throw Object.assign(new Error('답안 접수 시간이 아닙니다.'), { statusCode: 409 });
+  // 마감 직전에 보낸 요청이 이동 중이었던 경우 최대 3초까지 접수하되 기록 시간은 라운드 시간으로 제한합니다.
+  const elapsed = Math.min(TYPING_ROUND_MS, Math.max(0, now - startsAt));
   const correct = normalizeAnswer(answer) === normalizeAnswer(round.prompt);
   try {
     await db('rds_typing_answers', { method: 'POST', body: { round_id: round.id, participant_id: auth.pid, answer, elapsed_ms: elapsed, is_correct: correct }, headers: { Prefer: 'return=minimal' } });
@@ -411,7 +430,18 @@ async function adminState(event) {
   const rounds = await db(`rds_typing_rounds?select=*&session_id=eq.${session.id}&order=round_no.desc&limit=50`);
   const current = rounds[0] || null;
   let answers = [];
+  let typingTiming = { phase: 'waiting', remainingMs: 0 };
   if (current) {
+    const now = Date.now();
+    const startsAt = Date.parse(current.starts_at);
+    const endsAt = Date.parse(current.ends_at);
+    const phase = current.status === 'closed' ? 'result' : now < startsAt ? 'countdown' : now <= endsAt ? 'typing' : 'awaiting_close';
+    typingTiming = {
+      phase,
+      remainingMs: phase === 'countdown' ? Math.max(0, startsAt - now) : phase === 'typing' ? Math.max(0, endsAt - now) : 0,
+      startsAt: current.starts_at,
+      endsAt: current.ends_at,
+    };
     if (current.status === 'closed') answers = await db(`rds_typing_answers?select=answer,elapsed_ms,is_correct,participant:rds_participants(name,department,employee_no)&round_id=eq.${current.id}&order=elapsed_ms.asc&limit=400`);
     else {
       const hidden = await db(`rds_typing_answers?select=id&round_id=eq.${current.id}&limit=400`);
@@ -419,7 +449,7 @@ async function adminState(event) {
     }
   }
   const winners = session.status === 'finished' ? await publicWinners(session.id, 'typing') : [];
-  return { ...result, serverNow: Date.now(), rounds, currentRound: current, answers, winners };
+  return { ...result, serverNow: Date.now(), rounds, currentRound: current, typingTiming, answers, winners };
 }
 
 async function selectGame(event, body) {
@@ -573,10 +603,11 @@ async function advanceTelepathy(event) {
 
 async function startQuiz(event) {
   requireAdmin(event);
-  const questions = await db('rds_questions?select=id,prompt,answer,media_url,sort_order&category=eq.quiz&active=eq.true&order=sort_order.asc&limit=20');
+  const questions = await db('rds_questions?select=id,prompt,answer,explanation,media_url,sort_order&category=eq.quiz&active=eq.true&order=sort_order.asc&limit=20');
   if (questions.length < QUIZ_QUESTIONS) throw Object.assign(new Error('활성 R&D 퀴즈 문제는 10개여야 합니다.'), { statusCode: 409 });
-  const order = questions.slice(0, QUIZ_QUESTIONS).map(q => ({ id: q.id, prompt: q.prompt, answer: q.answer, mediaUrl: q.media_url || null }));
+  const order = questions.slice(0, QUIZ_QUESTIONS).map((q, index) => ({ id: q.id, prompt: q.prompt, answer: q.answer, explanation: q.explanation || '', mediaUrl: q.media_url || null, isPractice: index === 0 }));
   if (order.some(q => q.answer !== 'O' && q.answer !== 'X')) throw Object.assign(new Error('모든 R&D 퀴즈 문제의 정답을 O 또는 X로 설정해 주세요.'), { statusCode: 409 });
+  if (order.some(q => !q.explanation.trim())) throw Object.assign(new Error('모든 R&D 퀴즈 문제의 해설을 입력해 주세요.'), { statusCode: 409 });
   const starts = new Date(Date.now() + 3000); const ends = new Date(starts.getTime() + QUIZ_VOTE_MS);
   const inserted = await db('rds_sessions', { method: 'POST', body: { game_type: 'quiz', status: 'running', question_order: order, current_question: 0, starts_at: starts.toISOString(), ends_at: ends.toISOString(), phase_starts_at: starts.toISOString(), phase_ends_at: ends.toISOString(), result_revealed: false }, headers: { Prefer: 'return=representation' } });
   const session = inserted[0];
@@ -738,8 +769,9 @@ async function saveQuestions(event, body) {
     const id = Number(q.id); const category = ['preference','work','typing','quiz'].includes(q.category) ? q.category : null;
     const prompt = clean(q.prompt, 300); const optionA = category === 'preference' || category === 'work' ? clean(q.optionA, 120) : null; const optionB = category === 'preference' || category === 'work' ? clean(q.optionB, 120) : null;
     const answer = category === 'quiz' && (q.answer === 'O' || q.answer === 'X') ? q.answer : null;
-    if (!id || !category || !prompt || ((category === 'preference' || category === 'work') && (!optionA || !optionB)) || (category === 'quiz' && !answer)) throw Object.assign(new Error('문제, 선택지, 정답을 모두 확인해 주세요.'), { statusCode: 400 });
-    await db(`rds_questions?id=eq.${id}`, { method: 'PATCH', body: { prompt, option_a: optionA, option_b: optionB, answer, active: q.active !== false, updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } });
+    const explanation = category === 'quiz' ? clean(q.explanation, 1000) : null;
+    if (!id || !category || !prompt || ((category === 'preference' || category === 'work') && (!optionA || !optionB)) || (category === 'quiz' && (!answer || !explanation))) throw Object.assign(new Error('문제, 선택지, 정답, 해설을 모두 확인해 주세요.'), { statusCode: 400 });
+    await db(`rds_questions?id=eq.${id}`, { method: 'PATCH', body: { prompt, option_a: optionA, option_b: optionB, answer, explanation, active: q.active !== false, updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } });
   }
   return { ok: true };
 }
@@ -769,7 +801,7 @@ export async function handler(event) {
     const method = event.httpMethod || 'GET';
     if (method === 'OPTIONS') return { statusCode: 204, headers: { allow: 'GET, POST, OPTIONS' }, body: '' };
     const body = method === 'POST' ? parseBody(event) : {};
-    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.3.0', serverNow: Date.now() });
+    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.4.0', serverNow: Date.now() });
     if (action === 'register' && method === 'POST') return json(200, await register(body));
     if (action === 'state') return json(200, await participantState(event));
     if (action === 'vote' && method === 'POST') return json(200, await submitVote(event, body));

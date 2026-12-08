@@ -1,6 +1,6 @@
 {
   "name": "r-and-d-communication-game",
-  "version": "5.3.0",
+  "version": "5.4.0",
   "private": true,
   "type": "module",
   "description": "R&D본부 소통게임 - 타이핑게임 + 케미 텔레파시 + R&D O/X 퀴즈",

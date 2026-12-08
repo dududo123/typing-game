@@ -42,6 +42,7 @@ create table if not exists public.rds_questions (
   option_a text,
   option_b text,
   answer text,
+  explanation text,
   media_url text,
   sort_order integer not null default 0,
   active boolean not null default true,
@@ -254,18 +255,18 @@ where not exists (
 );
 
 
--- R&D본부 O/X 퀴즈 10문제. 1번은 점심시간 문제, 2번은 얼굴 이목구비 이미지 문제입니다.
-insert into public.rds_questions(category, prompt, option_a, option_b, answer, media_url, sort_order)
+-- R&D본부 O/X 퀴즈 10문제. 1번은 점수에 반영하지 않는 연습문제입니다.
+insert into public.rds_questions(category, prompt, option_a, option_b, answer, explanation, media_url, sort_order)
 select * from (values
-  ('quiz','R&D본부의 점심시간은 12:30~13:31이다.',null,null,'X',null,1),
-  ('quiz','사진 속 인물은 관리자가 지정한 ○○○이다. (이름과 정답을 수정해 주세요.)',null,null,'O','/assets/quiz-face-parts.webp',2),
-  ('quiz','R&D본부의 부서는 19개팀, 1개담당으로 이루어져 있다.',null,null,'O',null,3),
-  ('quiz','관리자가 4번 문제를 입력해 주세요.',null,null,'O',null,4),
-  ('quiz','관리자가 5번 문제를 입력해 주세요.',null,null,'O',null,5),
-  ('quiz','관리자가 6번 문제를 입력해 주세요.',null,null,'O',null,6),
-  ('quiz','관리자가 7번 문제를 입력해 주세요.',null,null,'O',null,7),
-  ('quiz','관리자가 8번 문제를 입력해 주세요.',null,null,'O',null,8),
-  ('quiz','관리자가 9번 문제를 입력해 주세요.',null,null,'O',null,9),
-  ('quiz','관리자가 10번 문제를 입력해 주세요.',null,null,'O',null,10)
-) as seed(category,prompt,option_a,option_b,answer,media_url,sort_order)
+  ('quiz','R&D본부의 점심시간은 12:30~13:31이다.',null,null,'X','기준 시간과 일치하지 않으므로 정답은 X입니다.',null,1),
+  ('quiz','사진 속 인물은 관리자가 지정한 ○○○이다. (이름과 정답을 수정해 주세요.)',null,null,'O','사진 속 인물의 이름과 정답에 맞는 해설을 관리자 페이지에서 수정해 주세요.','/assets/quiz-face-parts-v5-4.webp',2),
+  ('quiz','R&D본부의 부서는 19개팀, 1개담당으로 이루어져 있다.',null,null,'O','정답은 O입니다. 필요하면 근거를 포함한 해설로 수정해 주세요.',null,3),
+  ('quiz','관리자가 4번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,4),
+  ('quiz','관리자가 5번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,5),
+  ('quiz','관리자가 6번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,6),
+  ('quiz','관리자가 7번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,7),
+  ('quiz','관리자가 8번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,8),
+  ('quiz','관리자가 9번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,9),
+  ('quiz','관리자가 10번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,10)
+) as seed(category,prompt,option_a,option_b,answer,explanation,media_url,sort_order)
 where not exists (select 1 from public.rds_questions where category='quiz');
