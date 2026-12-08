@@ -518,7 +518,8 @@ export async function handler(event) {
     if (action === 'state') return json(200, await participantState(event));
     if (action === 'vote' && method === 'POST') return json(200, await submitVote(event, body));
     if (action === 'typing-submit' && method === 'POST') return json(200, await submitTyping(event, body));
-    if (action === 'admin-login' && method === 'POST') return adminLogin(body);
+    // Await here so admin-login rejections are handled by this function's JSON error response.
+    if (action === 'admin-login' && method === 'POST') return await adminLogin(body);
     if (action === 'admin-logout' && method === 'POST') return json(200, { ok: true }, { 'set-cookie': 'rds_admin=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
     if (action === 'admin-state') return json(200, await adminState(event));
     if (action === 'select-game' && method === 'POST') return json(200, await selectGame(event, body));
