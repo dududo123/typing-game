@@ -270,3 +270,59 @@ select * from (values
   ('quiz','관리자가 10번 문제를 입력해 주세요.',null,null,'O','정답 공개 때 표시할 해설을 입력해 주세요.',null,10)
 ) as seed(category,prompt,option_a,option_b,answer,explanation,media_url,sort_order)
 where not exists (select 1 from public.rds_questions where category='quiz');
+
+-- 타이핑게임 라운드 마감과 우승자 확정을 원자적으로 처리합니다.
+create or replace function public.rds_close_typing_round(p_round_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_round public.rds_typing_rounds%rowtype;
+  v_winner record;
+  v_has_winner boolean := false;
+begin
+  select * into v_round
+  from public.rds_typing_rounds
+  where id = p_round_id
+  for update;
+
+  if not found then
+    raise exception 'TYPING_ROUND_NOT_FOUND';
+  end if;
+
+  update public.rds_typing_rounds
+  set status = 'closed', closed_at = coalesce(closed_at, now())
+  where id = p_round_id
+  returning * into v_round;
+
+  select participant_id, elapsed_ms into v_winner
+  from public.rds_typing_answers
+  where round_id = p_round_id and is_correct = true
+  order by elapsed_ms asc, submitted_at asc
+  limit 1;
+
+  if found then
+    v_has_winner := true;
+    insert into public.rds_typing_winners(round_id, session_id, participant_id, elapsed_ms)
+    values (v_round.id, v_round.session_id, v_winner.participant_id, v_winner.elapsed_ms)
+    on conflict (round_id) do nothing;
+  end if;
+
+  return jsonb_build_object(
+    'id', v_round.id,
+    'session_id', v_round.session_id,
+    'round_no', v_round.round_no,
+    'prompt', v_round.prompt,
+    'status', v_round.status,
+    'starts_at', v_round.starts_at,
+    'ends_at', v_round.ends_at,
+    'closed_at', v_round.closed_at,
+    'has_winner', v_has_winner
+  );
+end;
+$$;
+
+revoke all on function public.rds_close_typing_round(uuid) from public, anon, authenticated;
+grant execute on function public.rds_close_typing_round(uuid) to service_role;

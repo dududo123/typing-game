@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 const root=path.resolve(new URL('..',import.meta.url).pathname);
-const required=['public/index.html','public/styles.css','public/app.js','public/assets/orac-login.webp','public/assets/orac-waiting.webp','public/assets/orac-start.webp','public/assets/quiz-face-parts-v5-4.webp','netlify/functions/game.mjs','netlify.toml','package.json','setup_v5.sql','migration_v5_1.sql','migration_v5_2.sql','migration_v5_3.sql','migration_v5_4.sql','scripts/api-flow.test.mjs','README.md'];
+const required=['public/index.html','public/styles.css','public/app.js','public/assets/orac-login.webp','public/assets/orac-waiting.webp','public/assets/orac-start.webp','public/assets/quiz-face-parts-v5-4.webp','netlify/functions/game.mjs','netlify.toml','package.json','setup_v5.sql','migration_v5_1.sql','migration_v5_2.sql','migration_v5_3.sql','migration_v5_4.sql','migration_v5_4_1.sql','scripts/api-flow.test.mjs','scripts/typing-close.test.mjs','README.md','VERIFICATION_v5.4.1.md'];
 for(const file of required){const full=path.join(root,file);if(!fs.existsSync(full)||fs.statSync(full).size===0)throw new Error(`Missing or empty: ${file}`);}
 const sql=fs.readFileSync(path.join(root,'setup_v5.sql'),'utf8');
 const migration=fs.readFileSync(path.join(root,'migration_v5_2.sql'),'utf8');
 const migration53=fs.readFileSync(path.join(root,'migration_v5_3.sql'),'utf8');
 const migration54=fs.readFileSync(path.join(root,'migration_v5_4.sql'),'utf8');
+const migration541=fs.readFileSync(path.join(root,'migration_v5_4_1.sql'),'utf8');
 const api=fs.readFileSync(path.join(root,'netlify/functions/game.mjs'),'utf8');
 const ui=fs.readFileSync(path.join(root,'public/app.js'),'utf8');
 const checks=[
@@ -30,8 +31,14 @@ const checks=[
  [migration54.includes('add column if not exists explanation')&&api.includes('QUIZ_SCORED_QUESTIONS')&&api.includes('if (index === 0) continue'),'연습문제 점수 제외와 해설 DB'],
  [ui.includes('연습문제 · 점수에 반영되지 않습니다')&&ui.includes('quiz-explanation'),'연습문제와 해설 화면'],
  [ui.includes('submitTypingWithRetry')&&api.includes('TYPING_SUBMIT_GRACE_MS'),'타이핑 제출 재시도와 전송 유예'],
+ [ui.includes("clockEl.removeAttribute('data-typing-clock')")&&ui.includes('mySubmission:{elapsed_ms:result.elapsedMs'),'참가자 제출 즉시 타이머 정지'],
  [ui.includes('typingTiming')&&ui.includes('라운드 결과'),'관리자 카운트다운·마감 결과 이동'],
- [migration54.includes('/assets/quiz-face-parts-v5-4.webp')&&ui.includes('v=5.4.0'),'얼굴 이미지 캐시 무효화'],
+ [api.includes('const starts = new Date(Date.now() + 3000); const ends = new Date(starts.getTime() + TYPING_ROUND_MS)'),'타이핑 관리자·참가자 공통 3초 카운트다운'],
+ [ui.includes('participantRefreshSeq')&&ui.includes('state.round?.id')&&ui.includes("document.addEventListener('visibilitychange'"),'참가자 다음 문제 상태 전환 보호'],
+ [migration541.includes('rds_close_typing_round')&&migration541.includes('for update')&&migration541.includes('on conflict (round_id) do nothing'),'타이핑 마감·우승자 확정 원자 처리'],
+ [api.includes("db('rpc/rds_close_typing_round'")&&api.includes("typingTiming: { phase: 'result'")&&api.includes('pendingResultSync'),'타이핑 마감 응답 결과 스냅샷'],
+ [ui.includes("const result=await api('close-typing'")&&ui.includes('adminRefreshSeq++;adminState=')&&ui.includes('renderAdmin();if(result.pendingResultSync)'),'타이핑 마감 즉시 타이머 정지·결과 렌더링'],
+ [migration54.includes('/assets/quiz-face-parts-v5-4.webp')&&ui.includes('v=5.4.1'),'얼굴 이미지 캐시 무효화'],
  [ui.includes("api('start-game'")&&api.includes('startSelectedGame'),'선택 게임 단일 시작 경로'],
  [ui.includes("api('end-quiz'")&&api.includes('endQuiz'),'O/X 중간 종료와 순위 집계'],
  [ui.includes('O/X 답변')&&!ui.includes('전체 ${state.participantCount||0}명 중'),'관리자 O/X 답변 인원만 표시'],

@@ -699,14 +699,48 @@ async function startTypingRound(event, body) {
 async function closeTypingRound(event, body) {
   requireAdmin(event);
   const roundId = clean(body.roundId, 80);
-  const rounds = await db(`rds_typing_rounds?select=*&id=eq.${encodeURIComponent(roundId)}&limit=1`); const round = rounds[0];
-  if (!round) throw Object.assign(new Error('라운드를 찾을 수 없습니다.'), { statusCode: 404 });
-  await db(`rds_typing_rounds?id=eq.${round.id}`, { method: 'PATCH', body: { status: 'closed', closed_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } });
-  const winner = await db(`rds_typing_answers?select=participant_id,elapsed_ms&round_id=eq.${round.id}&is_correct=eq.true&order=elapsed_ms.asc,submitted_at.asc&limit=1`);
-  if (winner[0]) {
-    await db('rds_typing_winners?on_conflict=round_id', { method: 'POST', body: { round_id: round.id, session_id: round.session_id, participant_id: winner[0].participant_id, elapsed_ms: winner[0].elapsed_ms }, headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' } });
+  const state = await getGameState();
+  const session = await getSession(state.active_session_id);
+  if (!session || session.game_type !== 'typing' || session.status === 'finished') throw Object.assign(new Error('진행 중인 타이핑게임이 없습니다.'), { statusCode: 409 });
+  const rounds = await db(`rds_typing_rounds?select=*&id=eq.${encodeURIComponent(roundId)}&session_id=eq.${encodeURIComponent(session.id)}&limit=1`);
+  const round = rounds[0];
+  if (!round) throw Object.assign(new Error('현재 타이핑 라운드를 찾을 수 없습니다.'), { statusCode: 404 });
+
+  // 라운드 상태 변경과 우승자 확정을 DB 트랜잭션 하나로 처리합니다.
+  // v5.4.0은 상태를 먼저 닫은 뒤 우승자 저장이 실패하면 API만 실패하여
+  // 관리자 화면이 열린 라운드로 남는 부분 성공 상태가 될 수 있었습니다.
+  const rpcResult = await db('rpc/rds_close_typing_round', { method: 'POST', body: { p_round_id: round.id }, headers: { Prefer: 'return=representation' } });
+  const closed = Array.isArray(rpcResult) ? rpcResult[0] : rpcResult;
+  const closedRound = {
+    ...round,
+    id: closed?.id || round.id,
+    session_id: closed?.session_id || round.session_id,
+    round_no: closed?.round_no ?? round.round_no,
+    prompt: closed?.prompt || round.prompt,
+    status: 'closed',
+    starts_at: closed?.starts_at || round.starts_at,
+    ends_at: closed?.ends_at || round.ends_at,
+    closed_at: closed?.closed_at || round.closed_at || new Date().toISOString(),
+  };
+
+  let answers = [];
+  let pendingResultSync = false;
+  try {
+    answers = await db(`rds_typing_answers?select=answer,elapsed_ms,is_correct,participant:rds_participants(name,department,employee_no)&round_id=eq.${round.id}&order=elapsed_ms.asc&limit=400`);
+  } catch (error) {
+    // 마감 자체는 이미 원자적으로 완료되었습니다. 결과 조회만 다음 상태 갱신에서 재시도합니다.
+    pendingResultSync = true;
+    console.error('Typing round closed, but the immediate result snapshot failed.', error);
   }
-  return { ok: true, hasWinner: Boolean(winner[0]) };
+
+  return {
+    ok: true,
+    round: closedRound,
+    typingTiming: { phase: 'result', remainingMs: 0, startsAt: closedRound.starts_at, endsAt: closedRound.ends_at },
+    answers,
+    hasWinner: Boolean(closed?.has_winner),
+    pendingResultSync,
+  };
 }
 async function nextTypingWait(event) {
   requireAdmin(event);
@@ -801,7 +835,7 @@ export async function handler(event) {
     const method = event.httpMethod || 'GET';
     if (method === 'OPTIONS') return { statusCode: 204, headers: { allow: 'GET, POST, OPTIONS' }, body: '' };
     const body = method === 'POST' ? parseBody(event) : {};
-    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.4.0', serverNow: Date.now() });
+    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.4.1', serverNow: Date.now() });
     if (action === 'register' && method === 'POST') return json(200, await register(body));
     if (action === 'state') return json(200, await participantState(event));
     if (action === 'vote' && method === 'POST') return json(200, await submitVote(event, body));

@@ -1,6 +1,34 @@
-# R&D본부 소통게임 v5.4.0
+# R&D본부 소통게임 v5.4.1
 
 타이핑게임, 케미 텔레파시, **R&D본부, 어디까지 알고 있니?** O/X 퀴즈를 하나의 참가 주소·QR·등록 명단에서 운영하는 Netlify + Supabase 전체 업데이트입니다. 이 ZIP 자체는 운영 사이트나 ZIP Market에 자동 배포되지 않습니다.
+
+## v5.4.1 긴급 수정
+
+### 타이핑게임에만 적용
+
+- 운영에서 `라운드 마감` 중 우승자 저장이나 후속 결과 조회가 실패하면, DB의 라운드는 닫혔는데 브라우저는 실패로 판단해 열린 화면과 타이머를 유지할 수 있던 부분 성공 상태를 재현하고 수정했습니다.
+- `migration_v5_4_1.sql`이 라운드 상태 변경과 우승자 확정을 하나의 DB 트랜잭션으로 처리합니다.
+- 관리자 화면은 마감 API가 성공하면 두 번째 상태 조회를 기다리지 않고 응답에 포함된 닫힌 라운드와 결과표를 즉시 적용합니다.
+- 마감 클릭 시 진행 중인 이전 상태 조회를 무효화하여, 느린 `open` 응답이 마감 결과 화면을 다시 덮어쓰지 못하게 했습니다.
+- 마감 후 결과표 조회만 일시 실패한 경우에도 마감 성공은 유지하고 다음 상태 갱신에서 결과표를 재동기화합니다.
+- 관리자·참가자 HTML은 재검증 없이 오래 남지 않도록 `no-store`로 제공하고, JS/CSS 주소를 v5.4.1로 갱신했습니다.
+- O/X v5.4.0 기능은 유지했으며 케미 텔레파시 로직·화면·문제는 변경하지 않았습니다.
+
+## v5.4.0에서 v5.4.1로 업데이트
+
+1. **ZIP Market이 아닌 미니게임 전용 Supabase**의 SQL Editor에서 `migration_v5_4_1.sql` 전체를 실행합니다.
+2. 기존 미니게임 GitHub 저장소에 아래 항목을 교체합니다.
+
+```text
+public/
+netlify/
+netlify.toml
+package.json
+package-lock.json
+```
+
+3. Netlify 최신 배포가 `Published`가 되면 관리자와 참가자 페이지를 새로고침합니다.
+4. Netlify 환경 변수는 변경하지 않습니다.
 
 ## v5.4.0 변경 사항
 
@@ -26,10 +54,10 @@
 - 참가자 정원 350명, 관리자 비밀번호 변경, 참가자 명단 Excel 내보내기
 - O/X 중도 종료와 최종 순위, 관리자 답변 인원 표시
 
-## v5.3.0에서 업데이트하는 순서
+## v5.3.0에서 바로 v5.4.1로 업데이트하는 순서
 
 1. **ZIP Market이 아닌 미니게임 전용 Supabase**를 엽니다.
-2. SQL Editor에서 `migration_v5_4.sql` 전체를 한 번 실행합니다.
+2. SQL Editor에서 `migration_v5_4.sql` 실행 후 `migration_v5_4_1.sql`을 실행합니다.
 3. 기존 미니게임 GitHub 저장소에 아래 항목을 교체합니다.
 
 ```text
@@ -45,9 +73,9 @@ package-lock.json
 
 ## 이전 버전에서 업데이트
 
-- v5.2.0: `migration_v5_3.sql` → `migration_v5_4.sql`
-- v5.1.0: `migration_v5_2.sql` → `migration_v5_3.sql` → `migration_v5_4.sql`
-- v5.0.0 또는 v5.0.1: `migration_v5_1.sql` → `migration_v5_2.sql` → `migration_v5_3.sql` → `migration_v5_4.sql`
+- v5.2.0: `migration_v5_3.sql` → `migration_v5_4.sql` → `migration_v5_4_1.sql`
+- v5.1.0: `migration_v5_2.sql` → `migration_v5_3.sql` → `migration_v5_4.sql` → `migration_v5_4_1.sql`
+- v5.0.0 또는 v5.0.1: `migration_v5_1.sql` → `migration_v5_2.sql` → `migration_v5_3.sql` → `migration_v5_4.sql` → `migration_v5_4_1.sql`
 - 처음 설치: 최신 `setup_v5.sql`만 실행 후 배포 파일 업로드
 
 > 모든 SQL은 ZIP Market용 Supabase가 아니라 미니게임 전용 Supabase에서만 실행하세요.
