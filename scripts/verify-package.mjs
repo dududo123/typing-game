@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 const root=path.resolve(new URL('..',import.meta.url).pathname);
-const required=['public/index.html','public/styles.css','public/app.js','public/assets/orac-login.webp','public/assets/orac-waiting.webp','public/assets/orac-start.webp','public/assets/quiz-face-parts.webp','netlify/functions/game.mjs','netlify.toml','package.json','setup_v5.sql','migration_v5_1.sql','migration_v5_2.sql','README.md'];
+const required=['public/index.html','public/styles.css','public/app.js','public/assets/orac-login.webp','public/assets/orac-waiting.webp','public/assets/orac-start.webp','public/assets/quiz-face-parts.webp','netlify/functions/game.mjs','netlify.toml','package.json','setup_v5.sql','migration_v5_1.sql','migration_v5_2.sql','migration_v5_3.sql','scripts/api-flow.test.mjs','README.md'];
 for(const file of required){const full=path.join(root,file);if(!fs.existsSync(full)||fs.statSync(full).size===0)throw new Error(`Missing or empty: ${file}`);}
 const sql=fs.readFileSync(path.join(root,'setup_v5.sql'),'utf8');
 const migration=fs.readFileSync(path.join(root,'migration_v5_2.sql'),'utf8');
+const migration53=fs.readFileSync(path.join(root,'migration_v5_3.sql'),'utf8');
 const api=fs.readFileSync(path.join(root,'netlify/functions/game.mjs'),'utf8');
 const ui=fs.readFileSync(path.join(root,'public/app.js'),'utf8');
 const checks=[
- [api.includes('const TELEPATHY_VOTE_MS = 15000'),'텔레파시 15초'],
+ [api.includes('const TELEPATHY_VOTE_MS = 12000'),'텔레파시 12초'],
+ [api.includes('const QUIZ_VOTE_MS = 7000'),'O/X 퀴즈 7초'],
  [api.includes('const TELEPATHY_QUESTIONS = 10'),'텔레파시 10문제'],
  [api.includes("phase: 'awaiting_result'")&&api.includes('revealTelepathyResult'),'수동 게임결과 확인'],
  [ui.includes('data-stopwatch')&&ui.includes('requestAnimationFrame'),'연속 스톱워치'],
@@ -23,6 +25,11 @@ const checks=[
  [sql.includes("category in ('preference','work','typing','quiz')")&&sql.includes('rds_quiz_answers'),'퀴즈 DB'],
  [migration.includes("19개팀, 1개담당")&&migration.includes("'O',null,2"),'2번 퀴즈와 정답 O'],
  [migration.includes('/assets/quiz-face-parts.webp'),'맛보기 이미지 연결'],
+ [migration53.includes('12:30~13:31')&&migration53.includes("answer = 'X'")&&migration53.includes('sort_order = 2'),'v5.3 문제 순서와 점심시간 정답'],
+ [ui.includes("api('start-game'")&&api.includes('startSelectedGame'),'선택 게임 단일 시작 경로'],
+ [ui.includes("api('end-quiz'")&&api.includes('endQuiz'),'O/X 중간 종료와 순위 집계'],
+ [ui.includes('O/X 답변')&&!ui.includes('전체 ${state.participantCount||0}명 중'),'관리자 O/X 답변 인원만 표시'],
+ [ui.includes('후 게임이 시작됩니다'),'카운트다운 안내 문구'],
  [!ui.includes('requestFullscreen'),'별도 전체화면 요청 제거'],
 ];
 for(const [ok,label] of checks)if(!ok)throw new Error(`Verification failed: ${label}`);

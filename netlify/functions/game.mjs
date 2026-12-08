@@ -5,9 +5,9 @@ const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || '';
 const SESSION_SECRET = process.env.ORAC_SESSION_SECRET || '';
 const INITIAL_ADMIN_PASSWORD = process.env.ORAC_ADMIN_PASSWORD || '';
 const MAX_PARTICIPANTS = 350;
-const TELEPATHY_VOTE_MS = 15000;
+const TELEPATHY_VOTE_MS = 12000;
 const TELEPATHY_QUESTIONS = 10;
-const QUIZ_VOTE_MS = 15000;
+const QUIZ_VOTE_MS = 7000;
 const QUIZ_QUESTIONS = 10;
 const TYPING_ROUND_MS = 30000;
 
@@ -262,8 +262,12 @@ async function participantState(event) {
       const current = await quizAggregate(session.id, timing.index);
       if (timing.phase === 'result' || timing.phase === 'finished') aggregate = current;
     }
-    if (timing.phase === 'finished') myScore = await participantQuizScore(session, auth.pid);
-    return { ...base, serverNow: Date.now(), sessionId: session.id, ...timing, question, questionNumber: timing.index + 1, totalQuestions: QUIZ_QUESTIONS, aggregate, correctAnswer: timing.phase === 'result' || timing.phase === 'finished' ? source?.answer : null, myAnswer, myScore };
+    let leaderboard = [];
+    if (timing.phase === 'finished') {
+      myScore = await participantQuizScore(session, auth.pid);
+      leaderboard = (await quizLeaderboard(session)).slice(0, 3);
+    }
+    return { ...base, serverNow: Date.now(), sessionId: session.id, ...timing, question, questionNumber: timing.index + 1, totalQuestions: QUIZ_QUESTIONS, aggregate, correctAnswer: timing.phase === 'result' || timing.phase === 'finished' ? source?.answer : null, myAnswer, myScore, leaderboard };
   }
 
   const rounds = await db(`rds_typing_rounds?select=*&session_id=eq.${session.id}&order=round_no.desc&limit=1`);
@@ -580,6 +584,26 @@ async function startQuiz(event) {
   return { ok: true, sessionId: session.id };
 }
 
+async function endQuiz(event) {
+  requireAdmin(event);
+  const state = await getGameState(); const session = await getSession(state.active_session_id);
+  if (!session || session.game_type !== 'quiz' || session.status !== 'running') throw Object.assign(new Error('종료할 R&D 퀴즈가 없습니다.'), { statusCode: 409 });
+  await Promise.all([
+    db(`rds_sessions?id=eq.${session.id}`, { method: 'PATCH', body: { status: 'finished', finished_at: new Date().toISOString(), result_revealed: true }, headers: { Prefer: 'return=minimal' } }),
+    db('rds_game_state?id=eq.1', { method: 'PATCH', body: { selected_game: 'quiz', screen: 'results', updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } }),
+  ]);
+  return { ok: true, phase: 'finished', leaderboard: await quizLeaderboard(session) };
+}
+
+async function startSelectedGame(event, body) {
+  requireAdmin(event);
+  const game = ['typing', 'telepathy', 'quiz'].includes(body.game) ? body.game : null;
+  if (!game) throw Object.assign(new Error('시작할 게임을 선택해 주세요.'), { statusCode: 400 });
+  if (game === 'telepathy') return startTelepathy(event);
+  if (game === 'quiz') return startQuiz(event);
+  return startTypingRound(event, body);
+}
+
 async function revealQuizResult(event) {
   requireAdmin(event);
   const state = await getGameState(); const session = await getSession(state.active_session_id);
@@ -745,7 +769,7 @@ export async function handler(event) {
     const method = event.httpMethod || 'GET';
     if (method === 'OPTIONS') return { statusCode: 204, headers: { allow: 'GET, POST, OPTIONS' }, body: '' };
     const body = method === 'POST' ? parseBody(event) : {};
-    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.2.0', serverNow: Date.now() });
+    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.3.0', serverNow: Date.now() });
     if (action === 'register' && method === 'POST') return json(200, await register(body));
     if (action === 'state') return json(200, await participantState(event));
     if (action === 'vote' && method === 'POST') return json(200, await submitVote(event, body));
@@ -756,12 +780,14 @@ export async function handler(event) {
     if (action === 'admin-logout' && method === 'POST') return json(200, { ok: true }, { 'set-cookie': 'rds_admin=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
     if (action === 'admin-state') return json(200, await adminState(event));
     if (action === 'select-game' && method === 'POST') return json(200, await selectGame(event, body));
+    if (action === 'start-game' && method === 'POST') return json(200, await startSelectedGame(event, body));
     if (action === 'start-telepathy' && method === 'POST') return json(200, await startTelepathy(event));
     if (action === 'reveal-telepathy' && method === 'POST') return json(200, await revealTelepathyResult(event));
     if ((action === 'next-telepathy' || action === 'finalize-telepathy') && method === 'POST') return json(200, await advanceTelepathy(event));
     if (action === 'start-quiz' && method === 'POST') return json(200, await startQuiz(event));
     if (action === 'reveal-quiz' && method === 'POST') return json(200, await revealQuizResult(event));
     if (action === 'next-quiz' && method === 'POST') return json(200, await advanceQuiz(event));
+    if (action === 'end-quiz' && method === 'POST') return json(200, await endQuiz(event));
     if (action === 'start-typing' && method === 'POST') return json(200, await startTypingRound(event, body));
     if (action === 'close-typing' && method === 'POST') return json(200, await closeTypingRound(event, body));
     if (action === 'next-typing-wait' && method === 'POST') return json(200, await nextTypingWait(event));

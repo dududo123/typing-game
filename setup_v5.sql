@@ -254,12 +254,12 @@ where not exists (
 );
 
 
--- R&D본부 O/X 퀴즈 10문제. 1번 정답과 문구는 관리자 화면에서 직접 수정할 수 있습니다.
+-- R&D본부 O/X 퀴즈 10문제. 1번은 점심시간 문제, 2번은 얼굴 이목구비 이미지 문제입니다.
 insert into public.rds_questions(category, prompt, option_a, option_b, answer, media_url, sort_order)
 select * from (values
-  ('quiz','사진 속 인물은 관리자가 지정한 ○○○이다. (이름과 정답을 수정해 주세요.)',null,null,'O','/assets/quiz-face-parts.webp',1),
-  ('quiz','R&D본부의 부서는 19개팀, 1개담당으로 이루어져 있다.',null,null,'O',null,2),
-  ('quiz','관리자가 3번 문제를 입력해 주세요.',null,null,'O',null,3),
+  ('quiz','R&D본부의 점심시간은 12:30~13:31이다.',null,null,'X',null,1),
+  ('quiz','사진 속 인물은 관리자가 지정한 ○○○이다. (이름과 정답을 수정해 주세요.)',null,null,'O','/assets/quiz-face-parts.webp',2),
+  ('quiz','R&D본부의 부서는 19개팀, 1개담당으로 이루어져 있다.',null,null,'O',null,3),
   ('quiz','관리자가 4번 문제를 입력해 주세요.',null,null,'O',null,4),
   ('quiz','관리자가 5번 문제를 입력해 주세요.',null,null,'O',null,5),
   ('quiz','관리자가 6번 문제를 입력해 주세요.',null,null,'O',null,6),
