@@ -4,9 +4,8 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || '';
 const SESSION_SECRET = process.env.ORAC_SESSION_SECRET || '';
 const INITIAL_ADMIN_PASSWORD = process.env.ORAC_ADMIN_PASSWORD || '';
-const MAX_PARTICIPANTS = 250;
-const TELEPATHY_VOTE_MS = 8000;
-const TELEPATHY_RESULT_MS = 3000;
+const MAX_PARTICIPANTS = 350;
+const TELEPATHY_VOTE_MS = 10000;
 const TELEPATHY_QUESTIONS = 7;
 const TYPING_ROUND_MS = 30000;
 
@@ -147,22 +146,22 @@ async function getParticipant(id) {
   return rows[0] || null;
 }
 async function participantCount() {
-  const rows = await db('rds_participants?select=id&limit=251');
+  const rows = await db('rds_participants?select=id&limit=351');
   return rows.length;
 }
 function telepathyPhase(session, now = Date.now()) {
-  if (!session?.starts_at) return { phase: 'waiting', index: -1, remainingMs: 0 };
-  const start = Date.parse(session.starts_at);
-  if (now < start) return { phase: 'countdown', index: 0, remainingMs: start - now };
-  const span = TELEPATHY_VOTE_MS + TELEPATHY_RESULT_MS;
-  const index = Math.floor((now - start) / span);
-  if (index >= TELEPATHY_QUESTIONS) return { phase: session.status === 'finished' ? 'finished' : 'finalizing', index: 6, remainingMs: 0 };
-  const within = (now - start) % span;
-  if (within < TELEPATHY_VOTE_MS) return { phase: 'voting', index, remainingMs: TELEPATHY_VOTE_MS - within };
-  return { phase: 'result', index, remainingMs: span - within };
+  if (!session) return { phase: 'waiting', index: -1, remainingMs: 0 };
+  const index = Math.max(0, Number(session.current_question) || 0);
+  if (session.status === 'finished') return { phase: 'finished', index, remainingMs: 0 };
+  const starts = Date.parse(session.phase_starts_at || session.starts_at || 0);
+  const ends = Date.parse(session.phase_ends_at || session.ends_at || 0);
+  if (!starts || !ends) return { phase: 'waiting', index, remainingMs: 0 };
+  if (now < starts) return { phase: 'countdown', index, remainingMs: starts - now };
+  if (now < ends) return { phase: 'voting', index, remainingMs: ends - now };
+  return { phase: 'result', index, remainingMs: 0 };
 }
 async function telepathyAggregate(sessionId, index) {
-  const votes = await db(`rds_telepathy_votes?select=choice&session_id=eq.${encodeURIComponent(sessionId)}&question_index=eq.${index}&limit=300`);
+  const votes = await db(`rds_telepathy_votes?select=choice&session_id=eq.${encodeURIComponent(sessionId)}&question_index=eq.${index}&limit=400`);
   const a = votes.filter(v => v.choice === 'A').length;
   const b = votes.filter(v => v.choice === 'B').length;
   const total = a + b;
@@ -174,6 +173,14 @@ async function publicWinners(sessionId, type) {
     return db(`rds_telepathy_winners?select=prize_no,score,participant:rds_participants(name,department)&session_id=eq.${encodeURIComponent(sessionId)}&order=prize_no.asc`);
   }
   return db(`rds_typing_winners?select=elapsed_ms,round:rds_typing_rounds(round_no,prompt),participant:rds_participants(name,department)&session_id=eq.${encodeURIComponent(sessionId)}&order=created_at.asc`);
+}
+
+async function participantTelepathyScore(sessionId, participantId) {
+  const value = await db('rpc/rds_participant_telepathy_score', {
+    method: 'POST',
+    body: { p_session_id: sessionId, p_participant_id: participantId },
+  });
+  return Number(Array.isArray(value) ? value[0] : value) || 0;
 }
 
 async function register(body) {
@@ -194,7 +201,7 @@ async function register(body) {
       const inserted = await db('rds_participants', { method: 'POST', body: { department, employee_no: employeeNo, name }, headers: { Prefer: 'return=representation' } });
       participant = inserted[0];
     } catch (error) {
-      if (String(error.message).includes('PARTICIPANT_CAPACITY_REACHED')) throw Object.assign(new Error('참가 정원 250명이 모두 등록되었습니다.'), { statusCode: 409 });
+       if (String(error.message).includes('PARTICIPANT_CAPACITY_REACHED')) throw Object.assign(new Error('참가 정원 350명이 모두 등록되었습니다.'), { statusCode: 409 });
       throw error;
     }
   }
@@ -206,24 +213,31 @@ async function register(body) {
 
 async function participantState(event) {
   const auth = requireParticipant(event);
-  const [state, participant] = await Promise.all([getGameState(), getParticipant(auth.pid)]);
+  const [state, participant, registeredCount] = await Promise.all([getGameState(), getParticipant(auth.pid), participantCount()]);
   if (!participant) throw Object.assign(new Error('참가 등록 명단이 초기화되었습니다. 다시 등록해 주세요.'), { statusCode: 401 });
   const session = await getSession(state.active_session_id);
-  const base = { serverNow: Date.now(), selectedGame: state.selected_game, screen: state.screen, participant, capacity: MAX_PARTICIPANTS };
+  const base = { serverNow: Date.now(), selectedGame: state.selected_game, screen: state.screen, participant, capacity: MAX_PARTICIPANTS, registeredCount };
   if (!session || session.game_type !== state.selected_game) return { ...base, phase: 'waiting' };
   if (state.selected_game === 'typing' && state.screen === 'waiting' && session.status !== 'finished') return { ...base, sessionId: session.id, phase: 'waiting' };
   if (state.selected_game === 'telepathy') {
     const timing = telepathyPhase(session);
     const questions = Array.isArray(session.question_order) ? session.question_order : [];
     const question = questions[timing.index] || null;
-    let aggregate = null; let myVote = null;
-    if (timing.phase === 'result' || timing.phase === 'finished' || timing.phase === 'finalizing') aggregate = await telepathyAggregate(session.id, timing.index);
+    let aggregate = null; let myVote = null; let voteCount = 0; let myScore = null;
+    if (timing.index >= 0 && timing.phase !== 'countdown') {
+      const currentAggregate = await telepathyAggregate(session.id, timing.index);
+      voteCount = currentAggregate.total;
+      if (timing.phase === 'result' || timing.phase === 'finished') aggregate = currentAggregate;
+    }
     if (timing.index >= 0) {
       const mine = await db(`rds_telepathy_votes?select=choice&session_id=eq.${session.id}&question_index=eq.${timing.index}&participant_id=eq.${auth.pid}&limit=1`);
       myVote = mine[0]?.choice || null;
     }
+    if ((timing.index >= TELEPATHY_QUESTIONS - 1 && timing.phase === 'result') || timing.index >= TELEPATHY_QUESTIONS || timing.phase === 'finished') {
+      myScore = await participantTelepathyScore(session.id, auth.pid);
+    }
     const winners = timing.phase === 'finished' ? await publicWinners(session.id, 'telepathy') : [];
-    return { ...base, sessionId: session.id, sessionStatus: session.status, ...timing, question, questionNumber: timing.index + 1, totalQuestions: 7, aggregate, myVote, winners };
+    return { ...base, sessionId: session.id, sessionStatus: session.status, ...timing, question, questionNumber: timing.index + 1, totalQuestions: 7, aggregate, voteCount, myVote, myScore, isTieBreak: timing.index >= TELEPATHY_QUESTIONS, tieCandidateCount: session.tiebreak_state?.candidateIds?.length || 0, winners };
   }
   const rounds = await db(`rds_typing_rounds?select=*&session_id=eq.${session.id}&order=round_no.desc&limit=1`);
   const round = rounds[0] || null;
@@ -291,19 +305,23 @@ async function adminState(event) {
   if (!session) return result;
   if (session.game_type === 'telepathy') {
     const timing = telepathyPhase(session);
-    let aggregate = null;
-    if (timing.phase !== 'voting' && timing.phase !== 'countdown' && timing.index >= 0) aggregate = await telepathyAggregate(session.id, timing.index);
+    let aggregate = null; let voteCount = 0;
+    if (timing.index >= 0 && timing.phase !== 'countdown') {
+      const currentAggregate = await telepathyAggregate(session.id, timing.index);
+      voteCount = currentAggregate.total;
+      if (timing.phase === 'result' || timing.phase === 'finished') aggregate = currentAggregate;
+    }
     const winners = session.status === 'finished' ? await publicWinners(session.id, 'telepathy') : [];
-    return { ...result, timing, aggregate, winners };
+    return { ...result, timing, aggregate, voteCount, winners };
   }
   const rounds = await db(`rds_typing_rounds?select=*&session_id=eq.${session.id}&order=round_no.desc&limit=50`);
   const current = rounds[0] || null;
   let answers = [];
   if (current) {
     if (current.status === 'closed') {
-      answers = await db(`rds_typing_answers?select=answer,elapsed_ms,is_correct,participant:rds_participants(name,department,employee_no)&round_id=eq.${current.id}&order=elapsed_ms.asc&limit=300`);
+      answers = await db(`rds_typing_answers?select=answer,elapsed_ms,is_correct,participant:rds_participants(name,department,employee_no)&round_id=eq.${current.id}&order=elapsed_ms.asc&limit=400`);
     } else {
-      const hidden = await db(`rds_typing_answers?select=id&round_id=eq.${current.id}&limit=300`);
+      const hidden = await db(`rds_typing_answers?select=id&round_id=eq.${current.id}&limit=400`);
       answers = hidden.map(() => ({ hidden: true }));
     }
   }
@@ -329,52 +347,127 @@ async function startTelepathy(event) {
   const selectedPreference = shuffled(preference).slice(0, 3);
   const order = [...selectedPreference.slice(0, 2), ...shuffled([selectedPreference[2], ...shuffled(work).slice(0, 4)])].map(q => ({ id: q.id, category: q.category, prompt: q.prompt, optionA: q.option_a, optionB: q.option_b }));
   const starts = new Date(Date.now() + 3000);
-  const ends = new Date(starts.getTime() + TELEPATHY_QUESTIONS * (TELEPATHY_VOTE_MS + TELEPATHY_RESULT_MS));
-  const inserted = await db('rds_sessions', { method: 'POST', body: { game_type: 'telepathy', status: 'running', question_order: order, starts_at: starts.toISOString(), ends_at: ends.toISOString() }, headers: { Prefer: 'return=representation' } });
+  const ends = new Date(starts.getTime() + TELEPATHY_VOTE_MS);
+  const inserted = await db('rds_sessions', { method: 'POST', body: {
+    game_type: 'telepathy', status: 'running', question_order: order,
+    starts_at: starts.toISOString(), ends_at: ends.toISOString(), current_question: 0,
+    phase_starts_at: starts.toISOString(), phase_ends_at: ends.toISOString(),
+    tiebreak_state: { points: {}, rounds: [], candidateIds: [] },
+  }, headers: { Prefer: 'return=representation' } });
   const session = inserted[0];
   await db('rds_game_state?id=eq.1', { method: 'PATCH', body: { selected_game: 'telepathy', active_session_id: session.id, screen: 'game', updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } });
   return { ok: true, sessionId: session.id, startsAt: session.starts_at, order };
 }
 
-async function finalizeTelepathy(event) {
-  requireAdmin(event);
-  const state = await getGameState(); const session = await getSession(state.active_session_id);
-  if (!session || session.game_type !== 'telepathy') throw Object.assign(new Error('완료할 케미 텔레파시 게임이 없습니다.'), { statusCode: 409 });
-  if (Date.now() < Date.parse(session.ends_at)) throw Object.assign(new Error('아직 7문제가 끝나지 않았습니다.'), { statusCode: 409 });
-  const existing = await publicWinners(session.id, 'telepathy');
-  if (existing.length) return { ok: true, winners: existing, alreadyFinalized: true };
+async function telepathyScoreData(session, tieState = session.tiebreak_state || {}) {
   const [participants, votes] = await Promise.all([
-    db('rds_participants?select=id,name,department&order=created_at.asc&limit=300'),
-    db(`rds_telepathy_votes?select=participant_id,question_index,choice&session_id=eq.${session.id}&limit=2000`),
+    db('rds_participants?select=id,name,department,created_at&order=created_at.asc&limit=400'),
+    db(`rds_telepathy_votes?select=participant_id,question_index,choice&session_id=eq.${session.id}&limit=10000`),
   ]);
   const scores = new Map(participants.map(p => [p.id, 0]));
   for (let i = 0; i < TELEPATHY_QUESTIONS; i++) {
-    const qVotes = votes.filter(v => v.question_index === i);
-    const a = qVotes.filter(v => v.choice === 'A').length; const b = qVotes.length - a;
+    const qVotes = votes.filter(v => Number(v.question_index) === i);
+    const a = qVotes.filter(v => v.choice === 'A').length;
+    const b = qVotes.length - a;
     const scoring = a === b ? new Set(['A', 'B']) : new Set([a > b ? 'A' : 'B']);
     for (const vote of qVotes) if (scoring.has(vote.choice)) scores.set(vote.participant_id, (scores.get(vote.participant_id) || 0) + 1);
   }
-  const groups = new Map();
-  for (const p of participants) {
-    const score = scores.get(p.id) || 0;
-    if (!groups.has(score)) groups.set(score, []);
-    groups.get(score).push(p);
+  const points = tieState?.points || {};
+  const ranked = participants.map(p => ({ ...p, score: scores.get(p.id) || 0, tiePoints: Number(points[p.id]) || 0 }))
+    .sort((a, b) => b.score - a.score || b.tiePoints - a.tiePoints || String(a.created_at).localeCompare(String(b.created_at)));
+  return { participants, votes, ranked };
+}
+
+function unresolvedTopThreeTie(ranked) {
+  let start = 0;
+  while (start < ranked.length && start < 3) {
+    const first = ranked[start];
+    let end = start + 1;
+    while (end < ranked.length && ranked[end].score === first.score && ranked[end].tiePoints === first.tiePoints) end++;
+    if (end - start > 1) return ranked.slice(start, end).map(p => p.id);
+    start = end;
   }
-  const chosen = [];
-  for (const score of [...groups.keys()].sort((a, b) => b - a)) {
-    const group = shuffled(groups.get(score));
-    const needed = 3 - chosen.length;
-    if (needed <= 0) break;
-    chosen.push(...group.slice(0, needed).map(p => ({ ...p, score })));
-  }
+  return [];
+}
+
+async function beginTelepathyQuestion(session, index, patch = {}) {
+  const starts = new Date(Date.now() + 3000);
+  const ends = new Date(starts.getTime() + TELEPATHY_VOTE_MS);
+  await db(`rds_sessions?id=eq.${session.id}`, { method: 'PATCH', body: {
+    current_question: index, phase_starts_at: starts.toISOString(), phase_ends_at: ends.toISOString(),
+    ends_at: ends.toISOString(), ...patch,
+  }, headers: { Prefer: 'return=minimal' } });
+  return { startsAt: starts.toISOString(), endsAt: ends.toISOString() };
+}
+
+async function finalizeTelepathySession(session, tieState) {
+  const existing = await publicWinners(session.id, 'telepathy');
+  if (existing.length) return existing;
+  const { ranked } = await telepathyScoreData(session, tieState);
+  const unresolved = unresolvedTopThreeTie(ranked);
+  if (unresolved.length) throw Object.assign(new Error('3위 이내 동점자가 남아 있어 추가 선택 문제가 필요합니다.'), { statusCode: 409 });
+  const chosen = ranked.slice(0, 3);
   if (chosen.length) {
     await db('rds_telepathy_winners', { method: 'POST', body: chosen.map((p, index) => ({ session_id: session.id, participant_id: p.id, prize_no: index + 1, score: p.score })), headers: { Prefer: 'return=minimal' } });
   }
   await Promise.all([
-    db(`rds_sessions?id=eq.${session.id}`, { method: 'PATCH', body: { status: 'finished', finished_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } }),
+    db(`rds_sessions?id=eq.${session.id}`, { method: 'PATCH', body: { status: 'finished', finished_at: new Date().toISOString(), tiebreak_state: tieState }, headers: { Prefer: 'return=minimal' } }),
     db('rds_game_state?id=eq.1', { method: 'PATCH', body: { screen: 'results', updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } }),
   ]);
-  return { ok: true, winners: await publicWinners(session.id, 'telepathy') };
+  return publicWinners(session.id, 'telepathy');
+}
+
+async function nextTieQuestion(session, tieState, candidateIds) {
+  const pool = await db('rds_questions?select=id,category,prompt,option_a,option_b&category=in.(preference,work)&active=eq.true&order=sort_order.asc&limit=100');
+  if (!pool.length) throw Object.assign(new Error('추가 선택 문제로 사용할 활성 문제가 없습니다.'), { statusCode: 409 });
+  const order = Array.isArray(session.question_order) ? [...session.question_order] : [];
+  const used = new Set(order.map(q => Number(q.id)));
+  const available = pool.filter(q => !used.has(Number(q.id)));
+  const source = available.length ? available : pool;
+  const q = source[crypto.randomInt(source.length)];
+  const question = { id: q.id, category: q.category, prompt: q.prompt, optionA: q.option_a, optionB: q.option_b, tieBreak: true };
+  order.push(question);
+  const nextState = { ...tieState, candidateIds, points: tieState.points || {}, rounds: tieState.rounds || [] };
+  await beginTelepathyQuestion(session, order.length - 1, { question_order: order, tiebreak_state: nextState });
+  return { questionIndex: order.length - 1, candidateCount: candidateIds.length };
+}
+
+async function advanceTelepathy(event) {
+  requireAdmin(event);
+  const gameState = await getGameState();
+  const session = await getSession(gameState.active_session_id);
+  if (!session || session.game_type !== 'telepathy' || session.status !== 'running') throw Object.assign(new Error('진행 중인 케미 텔레파시 게임이 없습니다.'), { statusCode: 409 });
+  const timing = telepathyPhase(session);
+  if (timing.phase !== 'result') throw Object.assign(new Error('현재 문제의 10초 투표가 끝난 뒤 진행해 주세요.'), { statusCode: 409 });
+  if (timing.index < TELEPATHY_QUESTIONS - 1) {
+    const next = await beginTelepathyQuestion(session, timing.index + 1);
+    return { ok: true, phase: 'next-question', questionIndex: timing.index + 1, ...next };
+  }
+
+  let tieState = session.tiebreak_state && typeof session.tiebreak_state === 'object'
+    ? { ...session.tiebreak_state, points: { ...(session.tiebreak_state.points || {}) }, rounds: [...(session.tiebreak_state.rounds || [])] }
+    : { points: {}, rounds: [], candidateIds: [] };
+
+  if (timing.index >= TELEPATHY_QUESTIONS && !tieState.rounds.some(round => Number(round.questionIndex) === timing.index)) {
+    const currentCandidates = new Set(tieState.candidateIds || []);
+    const votes = await db(`rds_telepathy_votes?select=participant_id,choice&session_id=eq.${session.id}&question_index=eq.${timing.index}&limit=400`);
+    const a = votes.filter(v => v.choice === 'A').length;
+    const b = votes.length - a;
+    const scoring = a === b ? new Set(['A', 'B']) : new Set([a > b ? 'A' : 'B']);
+    for (const vote of votes) {
+      if (currentCandidates.has(vote.participant_id) && scoring.has(vote.choice)) tieState.points[vote.participant_id] = (Number(tieState.points[vote.participant_id]) || 0) + 1;
+    }
+    tieState.rounds.push({ questionIndex: timing.index, candidateIds: [...currentCandidates], majority: a === b ? 'TIE' : a > b ? 'A' : 'B' });
+  }
+
+  const { ranked } = await telepathyScoreData(session, tieState);
+  const candidates = unresolvedTopThreeTie(ranked);
+  if (!candidates.length) {
+    const winners = await finalizeTelepathySession(session, tieState);
+    return { ok: true, phase: 'finished', winners };
+  }
+  const next = await nextTieQuestion(session, tieState, candidates);
+  return { ok: true, phase: 'tie-break', ...next };
 }
 
 async function ensureTypingSession() {
@@ -465,7 +558,7 @@ async function resetRounds(event) {
 }
 async function listParticipants(event) {
   requireAdmin(event);
-  return db('rds_participants?select=id,department,employee_no,name,created_at,last_seen_at&order=created_at.asc&limit=300');
+  return db('rds_participants?select=id,department,employee_no,name,created_at,last_seen_at&order=created_at.asc&limit=400');
 }
 async function clearParticipants(event, body) {
   requireAdmin(event);
@@ -513,7 +606,7 @@ export async function handler(event) {
     const method = event.httpMethod || 'GET';
     if (method === 'OPTIONS') return { statusCode: 204, headers: { allow: 'GET, POST, OPTIONS' }, body: '' };
     const body = method === 'POST' ? parseBody(event) : {};
-    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.0.1', serverNow: Date.now() });
+    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.1.0', serverNow: Date.now() });
     if (action === 'register' && method === 'POST') return json(200, await register(body));
     if (action === 'state') return json(200, await participantState(event));
     if (action === 'vote' && method === 'POST') return json(200, await submitVote(event, body));
@@ -524,7 +617,7 @@ export async function handler(event) {
     if (action === 'admin-state') return json(200, await adminState(event));
     if (action === 'select-game' && method === 'POST') return json(200, await selectGame(event, body));
     if (action === 'start-telepathy' && method === 'POST') return json(200, await startTelepathy(event));
-    if (action === 'finalize-telepathy' && method === 'POST') return json(200, await finalizeTelepathy(event));
+    if ((action === 'next-telepathy' || action === 'finalize-telepathy') && method === 'POST') return json(200, await advanceTelepathy(event));
     if (action === 'start-typing' && method === 'POST') return json(200, await startTypingRound(event, body));
     if (action === 'close-typing' && method === 'POST') return json(200, await closeTypingRound(event, body));
     if (action === 'next-typing-wait' && method === 'POST') return json(200, await nextTypingWait(event));
