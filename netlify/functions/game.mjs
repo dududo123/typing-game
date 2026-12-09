@@ -8,10 +8,9 @@ const MAX_PARTICIPANTS = 350;
 const TELEPATHY_VOTE_MS = 12000;
 const TELEPATHY_QUESTIONS = 10;
 const QUIZ_VOTE_MS = 11000;
-const QUIZ_QUESTIONS = 10;
+const QUIZ_QUESTIONS = 11;
 const QUIZ_SCORED_QUESTIONS = QUIZ_QUESTIONS - 1;
-const TYPING_ROUND_MS = 30000;
-const TYPING_SUBMIT_GRACE_MS = 3000;
+const MAX_TYPING_ELAPSED_MS = 2147483647; // PostgreSQL integer safety; rounds otherwise have no time limit.
 
 const json = (statusCode, body, headers = {}) => ({
   statusCode,
@@ -168,6 +167,14 @@ function timedChoicePhase(session, now = Date.now()) {
   return { phase: 'result', index, remainingMs: 0, startsAt, endsAt };
 }
 const telepathyPhase = timedChoicePhase;
+function typingRoundPhase(round, now = Date.now()) {
+  if (!round) return 'waiting';
+  if (round.status === 'closed') return 'result';
+  return now < Date.parse(round.starts_at) ? 'countdown' : 'typing';
+}
+function typingElapsedMs(round, now = Date.now()) {
+  return Math.min(MAX_TYPING_ELAPSED_MS, Math.max(0, now - Date.parse(round?.starts_at || 0)));
+}
 async function telepathyAggregate(sessionId, index) {
   const votes = await db(`rds_telepathy_votes?select=choice&session_id=eq.${encodeURIComponent(sessionId)}&question_index=eq.${index}&limit=400`);
   const a = votes.filter(v => v.choice === 'A').length;
@@ -270,22 +277,24 @@ async function participantState(event) {
       const current = await quizAggregate(session.id, timing.index);
       if (timing.phase === 'result' || timing.phase === 'finished') aggregate = current;
     }
-    let leaderboard = [];
+    let leaderboard = []; let tieCandidates = []; let tieSlots = 0;
     if (timing.phase === 'finished') {
       myScore = await participantQuizScore(session, auth.pid);
-      leaderboard = (await quizLeaderboard(session)).slice(0, 3);
+      const outcome = await quizOutcome(session);
+      leaderboard = outcome.winners; tieCandidates = outcome.tieCandidates; tieSlots = outcome.tieSlots;
     }
-    return { ...base, serverNow: Date.now(), sessionId: session.id, ...timing, question, questionNumber: timing.index + 1, totalQuestions: QUIZ_QUESTIONS, scoredQuestions: QUIZ_SCORED_QUESTIONS, isPractice: timing.index === 0, aggregate, correctAnswer: timing.phase === 'result' || timing.phase === 'finished' ? source?.answer : null, explanation: timing.phase === 'result' || timing.phase === 'finished' ? source?.explanation || '' : '', myAnswer, myScore, leaderboard };
+    return { ...base, serverNow: Date.now(), sessionId: session.id, ...timing, question, questionNumber: timing.index + 1, totalQuestions: QUIZ_QUESTIONS, scoredQuestions: QUIZ_SCORED_QUESTIONS, isPractice: timing.index === 0, aggregate, correctAnswer: timing.phase === 'result' || timing.phase === 'finished' ? source?.answer : null, explanation: timing.phase === 'result' || timing.phase === 'finished' ? source?.explanation || '' : '', myAnswer, myScore, leaderboard, tieCandidates, tieSlots, isTieCandidate: tieCandidates.some(row => row.id === auth.pid) };
   }
 
   const rounds = await db(`rds_typing_rounds?select=*&session_id=eq.${session.id}&order=round_no.desc&limit=1`);
   const round = rounds[0] || null;
   if (!round) return { ...base, sessionId: session.id, phase: session.status === 'finished' ? 'finished' : 'waiting', winners: session.status === 'finished' ? await publicWinners(session.id, 'typing') : [] };
-  const now = Date.now(); const starts = Date.parse(round.starts_at); const ends = Date.parse(round.ends_at);
-  let phase = round.status === 'closed' ? 'result' : now < starts ? 'countdown' : now <= ends ? 'typing' : 'awaiting_close';
+  const now = Date.now(); const starts = Date.parse(round.starts_at);
+  // 타이핑 라운드는 관리자가 마감할 때까지 계속 열려 있습니다.
+  let phase = typingRoundPhase(round, now);
   if (session.status === 'finished') phase = 'finished';
   const mine = await db(`rds_typing_answers?select=elapsed_ms,is_correct&round_id=eq.${round.id}&participant_id=eq.${auth.pid}&limit=1`);
-  const remainingMs = phase === 'countdown' ? Math.max(0, starts - Date.now()) : phase === 'typing' ? Math.max(0, ends - Date.now()) : 0;
+  const remainingMs = phase === 'countdown' ? Math.max(0, starts - Date.now()) : 0;
   return { ...base, serverNow: Date.now(), sessionId: session.id, phase, remainingMs, round: { id: round.id, number: round.round_no, prompt: round.prompt, startsAt: round.starts_at, endsAt: round.ends_at }, mySubmission: mine[0] || null, winners: phase === 'finished' ? await publicWinners(session.id, 'typing') : [] };
 }
 
@@ -352,8 +361,24 @@ async function quizLeaderboard(session) {
     if (index === 0) continue;
     if (order[index]?.answer === answer.choice) scores.set(answer.participant_id, (scores.get(answer.participant_id) || 0) + 1);
   }
-  return participants.map(p => ({ id: p.id, name: p.name, department: p.department, score: scores.get(p.id) || 0, createdAt: p.created_at }))
+  const answeredIds = new Set(answers.map(answer => answer.participant_id));
+  return participants.filter(p => answeredIds.has(p.id))
+    .map(p => ({ id: p.id, name: p.name, department: p.department, score: scores.get(p.id) || 0, createdAt: p.created_at }))
     .sort((a, b) => b.score - a.score || String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+
+function quizOutcomeFromLeaderboard(rows) {
+  if (!rows.length) return { winners: [], tieCandidates: [], tieSlots: 0 };
+  if (rows.length <= 2) return { winners: rows.slice(0, 2), tieCandidates: [], tieSlots: 0 };
+  const cutoffScore = rows[1].score;
+  const confirmed = rows.filter(row => row.score > cutoffScore).slice(0, 2);
+  const cutoffGroup = rows.filter(row => row.score === cutoffScore);
+  const tieSlots = Math.max(0, 2 - confirmed.length);
+  if (cutoffGroup.length > tieSlots) return { winners: confirmed, tieCandidates: cutoffGroup, tieSlots };
+  return { winners: rows.slice(0, 2), tieCandidates: [], tieSlots: 0 };
+}
+async function quizOutcome(session) {
+  return quizOutcomeFromLeaderboard(await quizLeaderboard(session));
 }
 
 async function submitTyping(event, body) {
@@ -362,10 +387,9 @@ async function submitTyping(event, body) {
   const rounds = await db(`rds_typing_rounds?select=*&id=eq.${encodeURIComponent(roundId)}&limit=1`);
   const round = rounds[0]; const now = Date.now();
   const startsAt = Date.parse(round?.starts_at || 0);
-  const endsAt = Date.parse(round?.ends_at || 0);
-  if (!round || round.status !== 'open' || now < startsAt || now > endsAt + TYPING_SUBMIT_GRACE_MS) throw Object.assign(new Error('답안 접수 시간이 아닙니다.'), { statusCode: 409 });
-  // 마감 직전에 보낸 요청이 이동 중이었던 경우 최대 3초까지 접수하되 기록 시간은 라운드 시간으로 제한합니다.
-  const elapsed = Math.min(TYPING_ROUND_MS, Math.max(0, now - startsAt));
+  if (!round || round.status !== 'open' || now < startsAt) throw Object.assign(new Error('답안 접수 시간이 아닙니다.'), { statusCode: 409 });
+  // 관리자가 마감하기 전까지 제한 없이 접수하며 DB 정수 범위만 안전하게 보호합니다.
+  const elapsed = typingElapsedMs(round, now);
   const correct = normalizeAnswer(answer) === normalizeAnswer(round.prompt);
   try {
     await db('rds_typing_answers', { method: 'POST', body: { round_id: round.id, participant_id: auth.pid, answer, elapsed_ms: elapsed, is_correct: correct }, headers: { Prefer: 'return=minimal' } });
@@ -418,14 +442,17 @@ async function adminState(event) {
     const timing = timedChoicePhase(session);
     const order = Array.isArray(session.question_order) ? session.question_order : [];
     const question = order[timing.index] || null;
-    let aggregate = null; let answerCount = 0; let leaderboard = [];
+    let aggregate = null; let answerCount = 0; let leaderboard = []; let quizTieCandidates = []; let quizTieSlots = 0;
     if (timing.index >= 0 && timing.phase !== 'countdown') {
       const current = await quizAggregate(session.id, timing.index);
       answerCount = current.total;
       if (timing.phase === 'result' || timing.phase === 'finished') aggregate = current;
     }
-    if (timing.phase === 'finished') leaderboard = await quizLeaderboard(session);
-    return { ...result, serverNow: Date.now(), timing, question, aggregate, answerCount, leaderboard };
+    if (timing.phase === 'finished') {
+      const outcome = await quizOutcome(session);
+      leaderboard = outcome.winners; quizTieCandidates = outcome.tieCandidates; quizTieSlots = outcome.tieSlots;
+    }
+    return { ...result, serverNow: Date.now(), timing, question, aggregate, answerCount, leaderboard, quizTieCandidates, quizTieSlots };
   }
   const rounds = await db(`rds_typing_rounds?select=*&session_id=eq.${session.id}&order=round_no.desc&limit=50`);
   const current = rounds[0] || null;
@@ -434,11 +461,10 @@ async function adminState(event) {
   if (current) {
     const now = Date.now();
     const startsAt = Date.parse(current.starts_at);
-    const endsAt = Date.parse(current.ends_at);
-    const phase = current.status === 'closed' ? 'result' : now < startsAt ? 'countdown' : now <= endsAt ? 'typing' : 'awaiting_close';
+    const phase = typingRoundPhase(current, now);
     typingTiming = {
       phase,
-      remainingMs: phase === 'countdown' ? Math.max(0, startsAt - now) : phase === 'typing' ? Math.max(0, endsAt - now) : 0,
+      remainingMs: phase === 'countdown' ? Math.max(0, startsAt - now) : 0,
       startsAt: current.starts_at,
       endsAt: current.ends_at,
     };
@@ -604,7 +630,7 @@ async function advanceTelepathy(event) {
 async function startQuiz(event) {
   requireAdmin(event);
   const questions = await db('rds_questions?select=id,prompt,answer,explanation,media_url,sort_order&category=eq.quiz&active=eq.true&order=sort_order.asc&limit=20');
-  if (questions.length < QUIZ_QUESTIONS) throw Object.assign(new Error('활성 R&D 퀴즈 문제는 10개여야 합니다.'), { statusCode: 409 });
+  if (questions.length < QUIZ_QUESTIONS) throw Object.assign(new Error('활성 R&D 퀴즈 문제는 11개여야 합니다.'), { statusCode: 409 });
   const order = questions.slice(0, QUIZ_QUESTIONS).map((q, index) => ({ id: q.id, prompt: q.prompt, answer: q.answer, explanation: q.explanation || '', mediaUrl: q.media_url || null, isPractice: index === 0 }));
   if (order.some(q => q.answer !== 'O' && q.answer !== 'X')) throw Object.assign(new Error('모든 R&D 퀴즈 문제의 정답을 O 또는 X로 설정해 주세요.'), { statusCode: 409 });
   if (order.some(q => !q.explanation.trim())) throw Object.assign(new Error('모든 R&D 퀴즈 문제의 해설을 입력해 주세요.'), { statusCode: 409 });
@@ -623,7 +649,8 @@ async function endQuiz(event) {
     db(`rds_sessions?id=eq.${session.id}`, { method: 'PATCH', body: { status: 'finished', finished_at: new Date().toISOString(), result_revealed: true }, headers: { Prefer: 'return=minimal' } }),
     db('rds_game_state?id=eq.1', { method: 'PATCH', body: { selected_game: 'quiz', screen: 'results', updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } }),
   ]);
-  return { ok: true, phase: 'finished', leaderboard: await quizLeaderboard(session) };
+  const outcome = await quizOutcome(session);
+  return { ok: true, phase: 'finished', leaderboard: outcome.winners, tieCandidates: outcome.tieCandidates, tieSlots: outcome.tieSlots };
 }
 
 async function startSelectedGame(event, body) {
@@ -660,7 +687,8 @@ async function advanceQuiz(event) {
     db(`rds_sessions?id=eq.${session.id}`, { method: 'PATCH', body: { status: 'finished', finished_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } }),
     db('rds_game_state?id=eq.1', { method: 'PATCH', body: { screen: 'results', updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } }),
   ]);
-  return { ok: true, phase: 'finished', leaderboard: await quizLeaderboard(session) };
+  const outcome = await quizOutcome(session);
+  return { ok: true, phase: 'finished', leaderboard: outcome.winners, tieCandidates: outcome.tieCandidates, tieSlots: outcome.tieSlots };
 }
 
 async function ensureTypingSession() {
@@ -691,7 +719,9 @@ async function startTypingRound(event, body) {
     throw Object.assign(new Error('이미 사용한 문제입니다. 다른 문제를 선택하거나 전체 라운드를 초기화해 주세요.'), { statusCode: 409 });
   }
   const prior = await db(`rds_typing_rounds?select=round_no&session_id=eq.${session.id}&order=round_no.desc&limit=1`);
-  const starts = new Date(Date.now() + 3000); const ends = new Date(starts.getTime() + TYPING_ROUND_MS);
+  const starts = new Date(Date.now() + 3000);
+  // ends_at은 기존 스키마 호환용 값이며, 실제 마감은 관리자 버튼만 수행합니다.
+  const ends = new Date(starts);
   const inserted = await db('rds_typing_rounds', { method: 'POST', body: { session_id: session.id, round_no: (prior[0]?.round_no || 0) + 1, prompt, starts_at: starts.toISOString(), ends_at: ends.toISOString(), status: 'open' }, headers: { Prefer: 'return=representation' } });
   await db('rds_game_state?id=eq.1', { method: 'PATCH', body: { selected_game: 'typing', active_session_id: session.id, screen: 'game', updated_at: new Date().toISOString() }, headers: { Prefer: 'return=minimal' } });
   return { ok: true, round: inserted[0] };
@@ -828,6 +858,8 @@ async function exportParticipants(event) {
   return { statusCode: 200, isBase64Encoded: true, headers: { 'content-type': 'application/vnd.ms-excel; charset=utf-8', 'content-disposition': 'attachment; filename="r-and-d-game-participants.xls"', 'cache-control': 'no-store' }, body: buffer.toString('base64') };
 }
 
+export { quizOutcomeFromLeaderboard, typingRoundPhase, typingElapsedMs };
+
 export async function handler(event) {
   try {
     assertEnvironment();
@@ -835,7 +867,7 @@ export async function handler(event) {
     const method = event.httpMethod || 'GET';
     if (method === 'OPTIONS') return { statusCode: 204, headers: { allow: 'GET, POST, OPTIONS' }, body: '' };
     const body = method === 'POST' ? parseBody(event) : {};
-    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.4.1', serverNow: Date.now() });
+    if (action === 'health') return json(200, { ok: true, service: 'R&D본부 소통게임', version: '5.5.0', serverNow: Date.now() });
     if (action === 'register' && method === 'POST') return json(200, await register(body));
     if (action === 'state') return json(200, await participantState(event));
     if (action === 'vote' && method === 'POST') return json(200, await submitVote(event, body));

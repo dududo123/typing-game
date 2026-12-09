@@ -8,7 +8,7 @@ process.env.ORAC_ADMIN_PASSWORD = 'test-password';
 
 const state = { id: 1, selected_game: 'quiz', active_session_id: null, screen: 'waiting' };
 const sessions = new Map();
-const questions = Array.from({ length: 10 }, (_, index) => ({
+const questions = Array.from({ length: 11 }, (_, index) => ({
   id: index + 1,
   prompt: index === 0 ? 'R&D본부의 점심시간은 12:30~13:31이다.' : `문제 ${index + 1}`,
   answer: index === 0 ? 'X' : 'O',
@@ -81,6 +81,7 @@ test('selected quiz start route creates and connects a quiz session, never a typ
   assert.equal(insertedSession.question_order[0].answer, 'X');
   assert.equal(insertedSession.question_order[0].isPractice, true);
   assert.equal(insertedSession.question_order[0].explanation, '연습문제 해설');
+  assert.equal(insertedSession.question_order.length, 11);
 
   const ended = await call('end-quiz', { method: 'POST', body: {}, cookie });
   assert.equal(ended.statusCode, 200);
